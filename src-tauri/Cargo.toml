@@ -1,0 +1,28 @@
+[package]
+name = "distrike"
+version = "0.1.0"
+description = "DiStrike — голос и сообщения для друзей"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+ed25519-dalek = "3"
+getrandom = "0.4"
+base64 = "0.22"
+zeroize = "1"
+uuid = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography","Win32_Foundation"] }
+
+[profile.release]
+strip = true
+opt-level = "s"
+codegen-units = 16
+panic = "abort"
