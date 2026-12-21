@@ -1,0 +1,611 @@
+import type { Address, Preferences } from "./types";
+import { ice } from "./types";
+import { repo } from "./store";
+import { Voice } from "./audio";
+import { pack, unpack, randomKey, utf } from "./encoding";
+import {
+  verify,
+  seal,
+  mailbox,
+  invite,
+  readInvite,
+  type Session,
+} from "./protocol";
+
+type Statistics = {
+  rtt?: number;
+  relay: boolean;
+  received: number;
+  sent: number;
+  loss?: number;
+  localSpeech: boolean;
+  remoteSpeech: boolean;
+};
+type State = {
+  status:
+    | "idle"
+    | "creating"
+    | "waiting"
+    | "connecting"
+    | "online"
+    | "reconnecting"
+    | "failed";
+  code: string;
+  peer?: Address;
+  voice: boolean;
+  joining: boolean;
+  mute: boolean;
+  deaf: boolean;
+  remoteVoice: boolean;
+  remoteMute: boolean;
+  typing: boolean;
+  stats?: Statistics;
+};
+const initial: State = {
+  status: "idle",
+  code: "",
+  voice: false,
+  joining: false,
+  mute: false,
+  deaf: false,
+  remoteVoice: false,
+  remoteMute: false,
+  typing: false,
+};
+type Hooks = {
+  change: (s: State) => void;
+  error: (e: unknown) => void;
+  refresh: (id: string) => void;
+  online: (p: Address) => void;
+};
+type Route = { url: string; owner: string; secret: string };
+const uuid =
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const ttl = 10 * 60 * 1000;
+
+export class Peer {
+  state = { ...initial };
+  private voice: Voice;
+  private pc?: RTCPeerConnection;
+  private dc?: RTCDataChannel;
+  private route?: Route;
+  private socket?: WebSocket;
+  private retry = 0;
+  private pin?: string;
+  private nonce = "";
+  private since = 0;
+  private socketTimer = 0;
+  private connectTimer = 0;
+  private statsTimer = 0;
+  private typingTimer = 0;
+  private lastTyped = 0;
+  private sent = new Set<string>();
+  private queue: Promise<void> = Promise.resolve();
+  private statsBusy = false;
+  private update(patch: Partial<State>) {
+    this.state = { ...this.state, ...patch };
+    this.hooks.change(this.state);
+  }
+  constructor(
+    public me: Address,
+    public prefs: Preferences,
+    private hooks: Hooks,
+  ) {
+    this.voice = new Voice(prefs, hooks.error, () => {
+      this.leave();
+      hooks.error(Error("Микрофон отключён"));
+    });
+  }
+  async configure(prefs: Preferences) {
+    await this.voice.configure(prefs);
+    this.prefs = prefs;
+  }
+  private drop() {
+    clearTimeout(this.connectTimer);
+    clearInterval(this.statsTimer);
+    clearTimeout(this.typingTimer);
+    this.voice.close();
+    const pc = this.pc;
+    this.pc = undefined;
+    this.dc = undefined;
+    pc?.close();
+    this.sent.clear();
+    this.queue = Promise.resolve();
+    this.nonce = "";
+  }
+  close() {
+    this.route = undefined;
+    this.pin = undefined;
+    this.retry = 0;
+    clearTimeout(this.socketTimer);
+    const socket = this.socket;
+    this.socket = undefined;
+    socket?.close();
+    this.drop();
+    this.update({ ...initial, peer: undefined, stats: undefined });
+  }
+  private fail(e: unknown) {
+    this.close();
+    this.update({ status: "failed" });
+    this.hooks.error(e);
+  }
+  private lost(pc: RTCPeerConnection) {
+    if (pc !== this.pc) return;
+    if (!this.route)
+      return this.fail(
+        Error(
+          "Связь прервалась. Обменяйтесь кодами ещё раз. При проблемах с NAT укажите TURN.",
+        ),
+      );
+    this.drop();
+    this.update({
+      ...initial,
+      code: this.state.code,
+      status: "reconnecting",
+      peer: undefined,
+      stats: undefined,
+    });
+    this.socket?.close();
+    if (!this.socket) this.reopen();
+  }
+  private create(initiator: boolean) {
+    this.drop();
+    const pc = (this.pc = new RTCPeerConnection(ice(this.prefs)));
+    this.since = Date.now();
+    this.update({ status: "creating", peer: undefined });
+    pc.onconnectionstatechange = () => {
+      if (pc !== this.pc) return;
+      if (pc.connectionState === "failed") this.lost(pc);
+      if (pc.connectionState === "disconnected") {
+        window.setTimeout(() => {
+          if (pc.connectionState === "disconnected") this.lost(pc);
+        }, 9000);
+      }
+    };
+    if (initiator) {
+      const transceiver = pc.addTransceiver("audio", { direction: "sendrecv" });
+      const codecs = RTCRtpReceiver.getCapabilities("audio")?.codecs;
+      if (codecs?.some((c) => c.mimeType.toLowerCase() === "audio/opus")) {
+        transceiver.setCodecPreferences(
+          [...codecs].sort(
+            (a, b) =>
+              Number(b.mimeType === "audio/opus") -
+              Number(a.mimeType === "audio/opus"),
+          ),
+        );
+      }
+      this.bind(pc, pc.createDataChannel("distrike/1", { ordered: true }));
+    } else
+      pc.ondatachannel = (event) => {
+        if (this.pc !== pc || this.dc || event.channel.label !== "distrike/1")
+          event.channel.close();
+        else this.bind(pc, event.channel);
+      };
+    return pc;
+  }
+  private async local(
+    pc: RTCPeerConnection,
+    desc: RTCSessionDescriptionInit,
+    to: string,
+  ) {
+    await pc.setLocalDescription(desc);
+    if (pc.iceGatheringState !== "complete") {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          pc.onicegatheringstatechange = null;
+          resolve();
+        };
+        const timer = window.setTimeout(done, 5000);
+        pc.onicegatheringstatechange = () => {
+          if (pc.iceGatheringState === "complete") done();
+        };
+      });
+    }
+    if (pc !== this.pc) return;
+    const sdp = pc.localDescription!.sdp;
+    if (!sdp.includes("a=candidate:"))
+      throw Error("ICE не нашёл адресов. Проверьте сеть и TURN.");
+    return seal({
+      type: desc.type as Session["type"],
+      from: this.me,
+      to,
+      nonce: this.nonce,
+      expires: Date.now() + ttl,
+      sdp,
+    });
+  }
+  private timeout(pc: RTCPeerConnection, ms: number) {
+    clearTimeout(this.connectTimer);
+    this.connectTimer = window.setTimeout(() => {
+      if (this.pc !== pc || this.state.status === "online") return;
+      if (this.route) this.lost(pc);
+      else
+        this.fail(
+          Error(
+            ms === ttl
+              ? "Время ожидания кода истекло"
+              : "Не удалось установить связь. Проверьте адрес STUN и попробуйте TURN.",
+          ),
+        );
+    }, ms);
+  }
+  private async offer() {
+    const pc = this.create(true);
+    this.nonce = randomKey();
+    const data = await this.local(pc, await pc.createOffer(), this.pin ?? "");
+    if (!data || this.pc !== pc) return;
+    this.timeout(pc, this.route ? 30000 : ttl);
+    this.update({ status: "waiting" });
+    return data;
+  }
+  private async answer(info: Session) {
+    const pc = this.create(false);
+    this.nonce = info.nonce;
+    this.update({ peer: info.from });
+    await pc.setRemoteDescription({ type: "offer", sdp: info.sdp });
+    const trans = pc
+      .getTransceivers()
+      .find((t) => t.receiver.track.kind === "audio");
+    if (!trans) throw Error("В приглашении нет голосового канала");
+    trans.direction = "sendrecv";
+    const data = await this.local(pc, await pc.createAnswer(), info.from.id);
+    if (!data || pc !== this.pc) return;
+    this.timeout(pc, this.route ? 30000 : ttl);
+    this.update({ status: "connecting" });
+    return data;
+  }
+  private async finish(info: Session) {
+    const pc = this.pc;
+    if (
+      !pc ||
+      pc.signalingState !== "have-local-offer" ||
+      this.nonce !== info.nonce ||
+      Date.now() - this.since > ttl
+    )
+      throw Error("Приглашение больше не активно");
+    this.update({ peer: info.from, status: "connecting" });
+    await pc.setRemoteDescription({ type: "answer", sdp: info.sdp });
+    if (pc === this.pc) this.timeout(pc, 30000);
+  }
+  async begin(pin?: string) {
+    this.close();
+    this.pin = pin;
+    try {
+      if (this.prefs.ws) {
+        const route = (this.route = {
+          url: this.prefs.ws,
+          owner: this.me.id,
+          secret: randomKey(),
+        });
+        this.update({
+          status: "connecting",
+          code: invite(route.url, route.owner, route.secret),
+        });
+        await this.dial(route);
+      } else {
+        const offer = await this.offer();
+        if (offer) {
+          const code = await pack(offer);
+          if (this.state.status === "waiting") this.update({ code });
+        }
+      }
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+  async accept(code: string, pin?: string) {
+    if (code.startsWith("DSW1.")) {
+      const route = readInvite(code);
+      if (route.owner === this.me.id || (pin && pin !== route.owner))
+        throw Error("Приглашение от другого профиля");
+      this.close();
+      this.route = route;
+      this.pin = route.owner;
+      this.update({ status: "connecting" });
+      await this.dial(route);
+      return;
+    }
+    const expect = this.state.status === "waiting" && !this.route;
+    const info = await verify(
+      await unpack(code),
+      this.me.id,
+      expect ? this.pin : pin,
+      expect ? this.nonce : undefined,
+    );
+    try {
+      if (expect) await this.finish(info);
+      else {
+        this.close();
+        this.pin = info.from.id;
+        const answer = await this.answer(info);
+        if (answer) {
+          const result = await pack(answer);
+          if (this.state.status === "connecting") this.update({ code: result });
+        }
+      }
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+  private reopen() {
+    if (!this.route) return;
+    clearTimeout(this.socketTimer);
+    this.socketTimer = window.setTimeout(
+      () => {
+        if (this.route) this.dial(this.route).catch((e) => this.fail(e));
+      },
+      Math.min(15000, 800 * 2 ** Math.min(5, this.retry++)) +
+        Math.random() * 350,
+    );
+  }
+  private async dial(route: Route) {
+    const box = await mailbox(route.secret);
+    if (route !== this.route) return;
+    const creator = route.owner === this.me.id;
+    const ws = (this.socket = new WebSocket(route.url));
+    ws.onopen = () => ws.send((creator ? "0." : "1.") + box.hash);
+    ws.onclose = () => {
+      if (ws !== this.socket) return;
+      this.socket = undefined;
+      if (this.state.status !== "online") {
+        this.drop();
+        this.update({ status: "reconnecting" });
+      }
+      this.reopen();
+    };
+    const send = async (data?: string) => {
+      if (!data) return;
+      const packet = await box.encrypt(data);
+      if (this.socket === ws && ws.readyState === WebSocket.OPEN)
+        ws.send(packet);
+    };
+    ws.onmessage = async (e) => {
+      if (this.socket !== ws || this.state.status === "online") return;
+      try {
+        if (e.data === "ready") {
+          this.update({ status: "waiting" });
+          return;
+        }
+        if (e.data === "apart") {
+          this.drop();
+          this.update({ status: "waiting", peer: undefined });
+          return;
+        }
+        if (e.data === "pair") {
+          if (creator) await send(await this.offer());
+          else this.update({ status: "connecting" });
+          return;
+        }
+        if (typeof e.data !== "string") throw Error("Недопустимый сигнал");
+        const info = await verify(
+          await box.decrypt(e.data),
+          this.me.id,
+          this.pin,
+          creator ? this.nonce : undefined,
+        );
+        if (ws !== this.socket) return;
+        if (creator) await this.finish(info);
+        else await send(await this.answer(info));
+      } catch (err) {
+        if (ws === this.socket) this.fail(err);
+      }
+    };
+  }
+  private bind(pc: RTCPeerConnection, dc: RTCDataChannel) {
+    this.dc = dc;
+    dc.binaryType = "arraybuffer";
+    dc.bufferedAmountLowThreshold = 32768;
+    dc.onbufferedamountlow = () => this.flush();
+    dc.onclose = () => this.lost(pc);
+    dc.onerror = () => this.lost(pc);
+    let count = 0,
+      start = 0;
+    dc.onmessage = (event) => {
+      if (pc !== this.pc) return;
+      if (Date.now() - start > 1000) {
+        count = 0;
+        start = Date.now();
+      }
+      if (
+        ++count > 250 ||
+        typeof event.data !== "string" ||
+        event.data.length > 19000
+      )
+        return this.fail(Error("Превышен лимит входящих данных"));
+      this.queue = this.queue
+        .then(async () => {
+          if (this.pc === pc) await this.receive(event.data, pc);
+        })
+        .catch((e) => {
+          if (pc === this.pc) this.fail(e);
+        });
+    };
+    dc.onopen = () => {
+      if (pc !== this.pc || !this.state.peer) return;
+      clearTimeout(this.connectTimer);
+      const peer = this.state.peer;
+      this.pin = peer.id;
+      this.retry = 0;
+      const trans = pc
+        .getTransceivers()
+        .find((t) => t.receiver.track.kind === "audio");
+      if (!trans) return this.fail(Error("Нет аудиоканала"));
+      this.voice.connect(trans);
+      this.update({ status: "online", code: "" });
+      repo
+        .remember(peer)
+        .then(() => {
+          if (pc === this.pc) {
+            this.hooks.online(peer);
+            this.flush();
+          }
+        })
+        .catch(this.hooks.error);
+      this.statsTimer = window.setInterval(() => this.measure(pc), 2400);
+      this.measure(pc);
+    };
+  }
+  private send(data: unknown) {
+    if (this.dc?.readyState === "open") this.dc.send(JSON.stringify(data));
+  }
+  private async receive(raw: string, pc: RTCPeerConnection) {
+    const peer = this.state.peer?.id;
+    if (!peer) throw Error("Нет собеседника");
+    const m = JSON.parse(raw);
+    if (
+      m.t === "chat" &&
+      typeof m.id === "string" &&
+      uuid.test(m.id) &&
+      typeof m.body === "string" &&
+      m.body.trim() &&
+      utf.encode(m.body).length <= 8192
+    ) {
+      const added = await repo.save({
+        id: m.id,
+        body: m.body,
+        peer,
+        time: Date.now(),
+        mine: false,
+        delivered: true,
+      });
+      if (this.pc !== pc) return;
+      this.send({ t: "ack", id: m.id });
+      if (added) this.hooks.refresh(peer);
+      this.update({ typing: false });
+    } else if (m.t === "ack" && this.sent.has(m.id)) {
+      await repo.acknowledge(peer, m.id);
+      if (this.pc !== pc) return;
+      this.sent.delete(m.id);
+      this.hooks.refresh(peer);
+      if (this.sent.size === 0) this.flush();
+    } else if (
+      m.t === "voice" &&
+      typeof m.active === "boolean" &&
+      typeof m.mute === "boolean"
+    ) {
+      this.update({ remoteVoice: m.active, remoteMute: m.mute });
+      this.gate();
+    } else if (m.t === "typing") {
+      this.update({ typing: true });
+      clearTimeout(this.typingTimer);
+      this.typingTimer = window.setTimeout(
+        () => this.update({ typing: false }),
+        2200,
+      );
+    }
+  }
+  async flush() {
+    const dc = this.dc,
+      peer = this.state.peer?.id;
+    if (!peer || dc?.readyState !== "open") return;
+    try {
+      const items = await repo.history(peer, true);
+      for (const m of items) {
+        if (
+          dc !== this.dc ||
+          dc.readyState !== "open" ||
+          dc.bufferedAmount > 131072 ||
+          this.sent.size >= 40
+        )
+          return;
+        if (this.sent.has(m.id)) continue;
+        this.sent.add(m.id);
+        this.send({ t: "chat", id: m.id, body: m.body });
+      }
+    } catch (e) {
+      this.hooks.error(e);
+    }
+  }
+  typing() {
+    if (Date.now() - this.lastTyped > 900) {
+      this.send({ t: "typing" });
+      this.lastTyped = Date.now();
+    }
+  }
+  private gate() {
+    const s = this.state;
+    this.voice.gate(
+      s.voice && s.remoteVoice && !s.mute,
+      s.voice && s.remoteVoice && !s.deaf,
+    );
+  }
+  private announce() {
+    this.gate();
+    this.send({ t: "voice", active: this.state.voice, mute: this.state.mute });
+  }
+  async join() {
+    if (
+      this.state.status !== "online" ||
+      this.state.joining ||
+      this.state.voice
+    )
+      return;
+    this.update({ joining: true });
+    try {
+      if (await this.voice.join()) {
+        this.update({ voice: true });
+        this.announce();
+      }
+    } catch (e) {
+      this.voice.leave();
+      this.hooks.error(e);
+    } finally {
+      this.update({ joining: false });
+    }
+  }
+  leave() {
+    this.voice.leave();
+    this.update({ voice: false, joining: false });
+    this.announce();
+  }
+  toggle(key: "deaf" | "mute") {
+    this.update({ [key]: !this.state[key] });
+    this.announce();
+  }
+  private async measure(pc: RTCPeerConnection) {
+    if (this.statsBusy) return;
+    this.statsBusy = true;
+    try {
+      const report = await pc.getStats();
+      if (this.pc !== pc) return;
+      const stats: Statistics = {
+        sent: 0,
+        received: 0,
+        relay: false,
+        localSpeech: false,
+        remoteSpeech: false,
+      };
+      report.forEach((r) => {
+        if (
+          r.type === "candidate-pair" &&
+          r.nominated &&
+          r.state === "succeeded"
+        ) {
+          if (r.currentRoundTripTime != null)
+            stats.rtt = Math.round(r.currentRoundTripTime * 1000);
+          stats.relay = [r.localCandidateId, r.remoteCandidateId].some(
+            (id) => report.get(id)?.candidateType === "relay",
+          );
+          stats.received = r.bytesReceived;
+          stats.sent = r.bytesSent;
+        }
+        if (r.type === "inbound-rtp" && r.kind === "audio") {
+          stats.remoteSpeech = r.audioLevel > 0.025;
+          if (r.packetsReceived)
+            stats.loss = Math.max(
+              0,
+              (100 * r.packetsLost) / (r.packetsLost + r.packetsReceived),
+            );
+        }
+        if (r.type === "media-source" && r.kind === "audio")
+          stats.localSpeech = r.audioLevel > 0.025;
+      });
+      this.update({ stats });
+    } catch {
+      /* Closing a connection can cancel getStats. */
+    } finally {
+      this.statsBusy = false;
+    }
+  }
+}
