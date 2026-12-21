@@ -168,7 +168,14 @@ pub fn save_contact(store: State<'_, Store>, profile: Profile) -> Result<()> {
     if !valid_profile(&profile) || profile.id == store.id() {
         return Err("Некорректный контакт".into());
     }
-    store.lock()?.execute("INSERT INTO contacts VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,avatar=excluded.avatar",params![profile.id,profile.name,profile.avatar]).map_err(error)?;
+    store
+        .lock()?
+        .execute(
+            "INSERT INTO contacts VALUES(?,?,?)
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name,avatar=excluded.avatar",
+            params![profile.id, profile.name, profile.avatar],
+        )
+        .map_err(error)?;
     Ok(())
 }
 #[tauri::command]
@@ -193,10 +200,39 @@ pub fn save_message(store: State<'_, Store>, message: Message) -> Result<bool> {
     store.insert(&message)
 }
 #[tauri::command]
-pub fn messages(store: State<'_, Store>, peer: String, pending: bool) -> Result<Vec<Message>> {
-    store.lock()?.prepare("SELECT id,mine,body,time,delivered FROM messages WHERE peer=? AND (?=0 OR (mine=1 AND delivered=0)) ORDER BY seq").map_err(error)?
-        .query_map(params![peer,pending],|r|Ok(Message{id:r.get(0)?,peer:peer.clone(),mine:r.get(1)?,body:r.get(2)?,time:r.get(3)?,delivered:r.get(4)?})).map_err(error)?
-        .collect::<rusqlite::Result<_>>().map_err(error)
+pub fn messages(
+    store: State<'_, Store>,
+    peer: String,
+    pending: bool,
+    limit: u32,
+) -> Result<Vec<Message>> {
+    let query = if pending {
+        "SELECT id,mine,body,time,delivered FROM messages WHERE peer=? AND mine=1 AND delivered=0
+         ORDER BY seq LIMIT ?"
+    } else {
+        "SELECT id,mine,body,time,delivered FROM messages WHERE peer=? ORDER BY seq DESC LIMIT ?"
+    };
+    let mut rows = store
+        .lock()?
+        .prepare(query)
+        .map_err(error)?
+        .query_map(params![peer, limit], |r| {
+            Ok(Message {
+                id: r.get(0)?,
+                peer: peer.clone(),
+                mine: r.get(1)?,
+                body: r.get(2)?,
+                time: r.get(3)?,
+                delivered: r.get(4)?,
+            })
+        })
+        .map_err(error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(error)?;
+    if !pending {
+        rows.reverse()
+    }
+    Ok(rows)
 }
 #[tauri::command]
 pub fn acknowledge(store: State<'_, Store>, peer: String, id: String) -> Result<()> {

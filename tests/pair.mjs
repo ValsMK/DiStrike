@@ -26,8 +26,7 @@ try {
       const page = await browser.newPage();
       page.on("pageerror", (err) => errors.push(String(err)));
       page.on("console", (msg) => {
-        if (msg.type() === "warning" || msg.type() === "error")
-          console.log(msg.text());
+        if (msg.type() === "warning" || msg.type() === "error") console.log(msg.text());
       });
       await page.goto(vite.resolvedUrls.local[0] + "tests/transport.html");
       await page.evaluate(async (name) => {
@@ -51,8 +50,7 @@ try {
       return page;
     }),
   );
-  const wait = (page, fn) =>
-    page.waitForFunction(fn, undefined, { timeout: 15000 });
+  const wait = (page, fn) => page.waitForFunction(fn, undefined, { timeout: 15000 });
   const both = (fn) => Promise.all([a, b].map((page) => wait(page, fn)));
   const offer = await a.evaluate(async () => {
     await p.begin();
@@ -114,10 +112,7 @@ try {
   console.log("Opus packets and nonzero audio energy in both directions");
   await a.evaluate(() => p.toggle("mute"));
   await wait(b, () => p.state.remoteMute);
-  assert.equal(
-    await a.evaluate(() => p.pc.getSenders()[0].track.enabled),
-    false,
-  );
+  assert.equal(await a.evaluate(() => p.pc.getSenders()[0].track.enabled), false);
   await a.evaluate(() => p.leave());
   await wait(b, () => !p.state.remoteVoice);
   await Promise.all([a, b].map((page) => page.evaluate(() => p.close())));
@@ -146,6 +141,16 @@ try {
     return lines.length === 4 && lines.every((m) => m.delivered);
   });
   console.log("recovered after signaling loss and data channel closure");
+  await a.evaluate(async () => {
+    const already = (await db.history(p.state.peer.id)).find((m) => m.mine);
+    p.dc.send(JSON.stringify({ t: "chat", id: already.id, body: "повторная доставка" }));
+  });
+  for (let i = 0; i < 24; i++) await save(a, "пакет " + i);
+  await both(async () => {
+    const all = await db.history(p.state.peer.id);
+    return all.length === 28 && all.every((m) => m.delivered) && all.at(-1).body === "пакет 23";
+  });
+  console.log("backlog drained, duplicate suppressed");
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

@@ -63,8 +63,7 @@ export function ice(p: Preferences): RTCConfiguration {
       credential: p.password,
     });
   }
-  if (p.relay && !p.turn)
-    throw Error("Укажите TURN или отключите режим «Только TURN»");
+  if (p.relay && !p.turn) throw Error("Укажите TURN или отключите режим «Только TURN»");
   return {
     iceServers,
     iceTransportPolicy: p.relay ? "relay" : "all",

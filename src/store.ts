@@ -9,7 +9,7 @@ export interface Repository {
   remember(profile: Address): Promise<void>;
   contacts(): Promise<Address[]>;
   save(message: Line): Promise<boolean>;
-  history(peer: string, pending?: boolean): Promise<Line[]>;
+  history(peer: string, pending?: boolean, limit?: number): Promise<Line[]>;
   acknowledge(peer: string, id: string): Promise<void>;
 }
 
@@ -20,7 +20,8 @@ const native: Repository = {
   remember: (profile) => invoke("save_contact", { profile }),
   contacts: () => invoke("contacts"),
   save: (message) => invoke("save_message", { message }),
-  history: (peer, pending = false) => invoke("messages", { peer, pending }),
+  history: (peer, pending = false, limit = 160) =>
+    invoke("messages", { peer, pending, limit: pending ? 16 : limit }),
   acknowledge: (peer, id) => invoke("acknowledge", { peer, id }),
 };
 
@@ -62,9 +63,7 @@ function preview(): Repository {
     return k;
   })();
   const history = async (peer: string, pending = false) =>
-    ((await read<Line[]>("m:" + peer)) ?? []).filter(
-      (m) => !pending || (m.mine && !m.delivered),
-    );
+    ((await read<Line[]>("m:" + peer)) ?? []).filter((m) => !pending || (m.mine && !m.delivered));
   const contacts = async () => (await read<Address[]>("contacts")) ?? [];
   let updates = Promise.resolve();
   function modify<T>(task: () => Promise<T>) {
@@ -77,9 +76,7 @@ function preview(): Repository {
   }
   return {
     async identity() {
-      const id = base64(
-        await crypto.subtle.exportKey("raw", (await key).publicKey),
-      );
+      const id = base64(await crypto.subtle.exportKey("raw", (await key).publicKey));
       return {
         ...((await read<Address>("me")) ?? { name: "", avatar: 0 }),
         id,
@@ -87,22 +84,16 @@ function preview(): Repository {
     },
     sign: async (payload) =>
       base64(
-        await crypto.subtle.sign(
-          "Ed25519",
-          (await key).privateKey,
-          new TextEncoder().encode(payload),
-        ),
+        await crypto.subtle.sign("Ed25519", (await key).privateKey, new TextEncoder().encode(payload)),
       ),
     profile: (p) => write("me", p),
     contacts,
-    history,
+    history: async (peer, pending = false, limit = 160) => {
+      const all = await history(peer, pending);
+      return pending ? all.slice(0, 16) : all.slice(-limit);
+    },
     remember: (p) =>
-      modify(async () =>
-        write("contacts", [
-          p,
-          ...(await contacts()).filter((c) => c.id !== p.id),
-        ]),
-      ),
+      modify(async () => write("contacts", [p, ...(await contacts()).filter((c) => c.id !== p.id)])),
     save: (m) =>
       modify(async () => {
         const all = await history(m.peer);
@@ -115,9 +106,7 @@ function preview(): Repository {
         const all = await history(peer);
         await write(
           "m:" + peer,
-          all.map((m) =>
-            m.id === id && m.mine ? { ...m, delivered: true } : m,
-          ),
+          all.map((m) => (m.id === id && m.mine ? { ...m, delivered: true } : m)),
         );
       }),
   };

@@ -22,8 +22,7 @@ export async function capture(p: AudioPrefs) {
   }
 }
 
-export const stop = (s?: MediaStream) =>
-  s?.getTracks().forEach((t) => t.stop());
+export const stop = (s?: MediaStream) => s?.getTracks().forEach((t) => t.stop());
 export class Voice {
   private speaker = new Audio();
   private stream?: MediaStream;
@@ -76,13 +75,7 @@ export class Voice {
       }
       await this.speaker
         .play()
-        .catch(() =>
-          this.onError(
-            Error(
-              "Не удалось воспроизвести звук. Проверьте устройство вывода.",
-            ),
-          ),
-        );
+        .catch(() => this.onError(Error("Не удалось воспроизвести звук. Проверьте устройство вывода.")));
       return this.epoch === token;
     } catch (e) {
       stop(stream);

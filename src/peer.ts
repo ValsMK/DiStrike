@@ -3,14 +3,7 @@ import { ice } from "./types";
 import { repo } from "./store";
 import { Voice } from "./audio";
 import { pack, unpack, randomKey, utf } from "./encoding";
-import {
-  verify,
-  seal,
-  mailbox,
-  invite,
-  readInvite,
-  type Session,
-} from "./protocol";
+import { verify, seal, mailbox, invite, readInvite, type Session } from "./protocol";
 
 type Statistics = {
   rtt?: number;
@@ -22,14 +15,8 @@ type Statistics = {
   remoteSpeech: boolean;
 };
 type State = {
-  status:
-    | "idle"
-    | "creating"
-    | "waiting"
-    | "connecting"
-    | "online"
-    | "reconnecting"
-    | "failed";
+  localOnly?: boolean;
+  status: "idle" | "creating" | "waiting" | "connecting" | "online" | "reconnecting" | "failed";
   code: string;
   peer?: Address;
   voice: boolean;
@@ -59,8 +46,7 @@ type Hooks = {
   online: (p: Address) => void;
 };
 type Route = { url: string; owner: string; secret: string };
-const uuid =
-  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const ttl = 10 * 60 * 1000;
 
 export class Peer {
@@ -79,6 +65,9 @@ export class Peer {
   private statsTimer = 0;
   private typingTimer = 0;
   private lastTyped = 0;
+  private flushTimer = 0;
+  private flushAfter = 0;
+  private loadId = 0;
   private sent = new Set<string>();
   private queue: Promise<void> = Promise.resolve();
   private statsBusy = false;
@@ -104,6 +93,9 @@ export class Peer {
     clearTimeout(this.connectTimer);
     clearInterval(this.statsTimer);
     clearTimeout(this.typingTimer);
+    clearTimeout(this.flushTimer);
+    this.flushTimer = this.flushAfter = 0;
+    this.loadId++;
     this.voice.close();
     const pc = this.pc;
     this.pc = undefined;
@@ -122,7 +114,13 @@ export class Peer {
     this.socket = undefined;
     socket?.close();
     this.drop();
-    this.update({ ...initial, peer: undefined, stats: undefined });
+    this.update({
+      ...initial,
+      mute: this.state.mute,
+      deaf: this.state.deaf,
+      peer: undefined,
+      stats: undefined,
+    });
   }
   private fail(e: unknown) {
     this.close();
@@ -133,13 +131,13 @@ export class Peer {
     if (pc !== this.pc) return;
     if (!this.route)
       return this.fail(
-        Error(
-          "Связь прервалась. Обменяйтесь кодами ещё раз. При проблемах с NAT укажите TURN.",
-        ),
+        Error("Связь прервалась. Обменяйтесь кодами ещё раз. При проблемах с NAT укажите TURN."),
       );
     this.drop();
     this.update({
       ...initial,
+      mute: this.state.mute,
+      deaf: this.state.deaf,
       code: this.state.code,
       status: "reconnecting",
       peer: undefined,
@@ -152,7 +150,7 @@ export class Peer {
     this.drop();
     const pc = (this.pc = new RTCPeerConnection(ice(this.prefs)));
     this.since = Date.now();
-    this.update({ status: "creating", peer: undefined });
+    this.update({ status: "creating", peer: undefined, localOnly: false });
     pc.onconnectionstatechange = () => {
       if (pc !== this.pc) return;
       if (pc.connectionState === "failed") this.lost(pc);
@@ -168,26 +166,19 @@ export class Peer {
       if (codecs?.some((c) => c.mimeType.toLowerCase() === "audio/opus")) {
         transceiver.setCodecPreferences(
           [...codecs].sort(
-            (a, b) =>
-              Number(b.mimeType === "audio/opus") -
-              Number(a.mimeType === "audio/opus"),
+            (a, b) => Number(b.mimeType === "audio/opus") - Number(a.mimeType === "audio/opus"),
           ),
         );
       }
       this.bind(pc, pc.createDataChannel("distrike/1", { ordered: true }));
     } else
       pc.ondatachannel = (event) => {
-        if (this.pc !== pc || this.dc || event.channel.label !== "distrike/1")
-          event.channel.close();
+        if (this.pc !== pc || this.dc || event.channel.label !== "distrike/1") event.channel.close();
         else this.bind(pc, event.channel);
       };
     return pc;
   }
-  private async local(
-    pc: RTCPeerConnection,
-    desc: RTCSessionDescriptionInit,
-    to: string,
-  ) {
+  private async local(pc: RTCPeerConnection, desc: RTCSessionDescriptionInit, to: string) {
     await pc.setLocalDescription(desc);
     if (pc.iceGatheringState !== "complete") {
       await new Promise<void>((resolve) => {
@@ -204,8 +195,8 @@ export class Peer {
     }
     if (pc !== this.pc) return;
     const sdp = pc.localDescription!.sdp;
-    if (!sdp.includes("a=candidate:"))
-      throw Error("ICE не нашёл адресов. Проверьте сеть и TURN.");
+    if (!sdp.includes("a=candidate:")) throw Error("ICE не нашёл адресов. Проверьте сеть и TURN.");
+    this.update({ localOnly: !sdp.includes(" typ srflx") && !sdp.includes(" typ relay") });
     return seal({
       type: desc.type as Session["type"],
       from: this.me,
@@ -244,9 +235,7 @@ export class Peer {
     this.nonce = info.nonce;
     this.update({ peer: info.from });
     await pc.setRemoteDescription({ type: "offer", sdp: info.sdp });
-    const trans = pc
-      .getTransceivers()
-      .find((t) => t.receiver.track.kind === "audio");
+    const trans = pc.getTransceivers().find((t) => t.receiver.track.kind === "audio");
     if (!trans) throw Error("В приглашении нет голосового канала");
     trans.direction = "sendrecv";
     const data = await this.local(pc, await pc.createAnswer(), info.from.id);
@@ -295,6 +284,8 @@ export class Peer {
     }
   }
   async accept(code: string, pin?: string) {
+    const expect = this.state.status === "waiting" && !this.route;
+    if (expect && code.startsWith("DSW1.")) throw Error("Вставьте ответный код, а не новое приглашение");
     if (code.startsWith("DSW1.")) {
       const route = readInvite(code);
       if (route.owner === this.me.id || (pin && pin !== route.owner))
@@ -306,7 +297,6 @@ export class Peer {
       await this.dial(route);
       return;
     }
-    const expect = this.state.status === "waiting" && !this.route;
     const info = await verify(
       await unpack(code),
       this.me.id,
@@ -335,19 +325,21 @@ export class Peer {
       () => {
         if (this.route) this.dial(this.route).catch((e) => this.fail(e));
       },
-      Math.min(15000, 800 * 2 ** Math.min(5, this.retry++)) +
-        Math.random() * 350,
+      Math.min(15000, 800 * 2 ** Math.min(5, this.retry++)) + Math.random() * 350,
     );
   }
   private async dial(route: Route) {
+    ice(this.prefs);
     const box = await mailbox(route.secret);
     if (route !== this.route) return;
     const creator = route.owner === this.me.id;
     const ws = (this.socket = new WebSocket(route.url));
     ws.onopen = () => ws.send((creator ? "0." : "1.") + box.hash);
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (ws !== this.socket) return;
       this.socket = undefined;
+      if (event.code === 4001 && this.state.status !== "online" && this.retry > 2)
+        return this.fail(Error("Приглашение уже используется. Создайте новое."));
       if (this.state.status !== "online") {
         this.drop();
         this.update({ status: "reconnecting" });
@@ -357,8 +349,7 @@ export class Peer {
     const send = async (data?: string) => {
       if (!data) return;
       const packet = await box.encrypt(data);
-      if (this.socket === ws && ws.readyState === WebSocket.OPEN)
-        ws.send(packet);
+      if (this.socket === ws && ws.readyState === WebSocket.OPEN) ws.send(packet);
     };
     ws.onmessage = async (e) => {
       if (this.socket !== ws || this.state.status === "online") return;
@@ -407,11 +398,7 @@ export class Peer {
         count = 0;
         start = Date.now();
       }
-      if (
-        ++count > 250 ||
-        typeof event.data !== "string" ||
-        event.data.length > 19000
-      )
+      if (++count > 250 || typeof event.data !== "string" || event.data.length > 19000)
         return this.fail(Error("Превышен лимит входящих данных"));
       this.queue = this.queue
         .then(async () => {
@@ -427,9 +414,7 @@ export class Peer {
       const peer = this.state.peer;
       this.pin = peer.id;
       this.retry = 0;
-      const trans = pc
-        .getTransceivers()
-        .find((t) => t.receiver.track.kind === "audio");
+      const trans = pc.getTransceivers().find((t) => t.receiver.track.kind === "audio");
       if (!trans) return this.fail(Error("Нет аудиоканала"));
       this.voice.connect(trans);
       this.update({ status: "online", code: "" });
@@ -442,7 +427,7 @@ export class Peer {
           }
         })
         .catch(this.hooks.error);
-      this.statsTimer = window.setInterval(() => this.measure(pc), 2400);
+      this.watchStats(pc);
       this.measure(pc);
     };
   }
@@ -479,34 +464,39 @@ export class Peer {
       this.sent.delete(m.id);
       this.hooks.refresh(peer);
       if (this.sent.size === 0) this.flush();
-    } else if (
-      m.t === "voice" &&
-      typeof m.active === "boolean" &&
-      typeof m.mute === "boolean"
-    ) {
+    } else if (m.t === "voice" && typeof m.active === "boolean" && typeof m.mute === "boolean") {
       this.update({ remoteVoice: m.active, remoteMute: m.mute });
       this.gate();
     } else if (m.t === "typing") {
       this.update({ typing: true });
       clearTimeout(this.typingTimer);
-      this.typingTimer = window.setTimeout(
-        () => this.update({ typing: false }),
-        2200,
-      );
+      this.typingTimer = window.setTimeout(() => this.update({ typing: false }), 2200);
     }
   }
   async flush() {
     const dc = this.dc,
       peer = this.state.peer?.id;
-    if (!peer || dc?.readyState !== "open") return;
+    if (!peer || dc?.readyState !== "open" || this.flushTimer) return;
+    // Pace backlog delivery to leave capacity for acknowledgments and audio.
+    const delay = this.flushAfter - performance.now();
+    if (delay > 0) {
+      this.flushTimer = window.setTimeout(() => {
+        this.flushTimer = 0;
+        this.flush();
+      }, Math.ceil(delay));
+      return;
+    }
+    const token = ++this.loadId;
     try {
       const items = await repo.history(peer, true);
+      if (token !== this.loadId) return;
+      this.flushAfter = performance.now() + 120;
       for (const m of items) {
         if (
           dc !== this.dc ||
           dc.readyState !== "open" ||
           dc.bufferedAmount > 131072 ||
-          this.sent.size >= 40
+          this.sent.size >= 8
         )
           return;
         if (this.sent.has(m.id)) continue;
@@ -525,26 +515,23 @@ export class Peer {
   }
   private gate() {
     const s = this.state;
-    this.voice.gate(
-      s.voice && s.remoteVoice && !s.mute,
-      s.voice && s.remoteVoice && !s.deaf,
-    );
+    this.voice.gate(s.voice && s.remoteVoice && !s.mute, s.voice && s.remoteVoice && !s.deaf);
   }
   private announce() {
     this.gate();
     this.send({ t: "voice", active: this.state.voice, mute: this.state.mute });
   }
+  private watchStats(pc: RTCPeerConnection) {
+    clearInterval(this.statsTimer);
+    this.statsTimer = window.setInterval(() => this.measure(pc), this.state.voice ? 300 : 3000);
+  }
   async join() {
-    if (
-      this.state.status !== "online" ||
-      this.state.joining ||
-      this.state.voice
-    )
-      return;
+    if (this.state.status !== "online" || this.state.joining || this.state.voice) return;
     this.update({ joining: true });
     try {
       if (await this.voice.join()) {
         this.update({ voice: true });
+        if (this.pc) this.watchStats(this.pc);
         this.announce();
       }
     } catch (e) {
@@ -557,6 +544,7 @@ export class Peer {
   leave() {
     this.voice.leave();
     this.update({ voice: false, joining: false });
+    if (this.pc) this.watchStats(this.pc);
     this.announce();
   }
   toggle(key: "deaf" | "mute") {
@@ -577,13 +565,8 @@ export class Peer {
         remoteSpeech: false,
       };
       report.forEach((r) => {
-        if (
-          r.type === "candidate-pair" &&
-          r.nominated &&
-          r.state === "succeeded"
-        ) {
-          if (r.currentRoundTripTime != null)
-            stats.rtt = Math.round(r.currentRoundTripTime * 1000);
+        if (r.type === "candidate-pair" && r.nominated && r.state === "succeeded") {
+          if (r.currentRoundTripTime != null) stats.rtt = Math.round(r.currentRoundTripTime * 1000);
           stats.relay = [r.localCandidateId, r.remoteCandidateId].some(
             (id) => report.get(id)?.candidateType === "relay",
           );
@@ -593,13 +576,9 @@ export class Peer {
         if (r.type === "inbound-rtp" && r.kind === "audio") {
           stats.remoteSpeech = r.audioLevel > 0.025;
           if (r.packetsReceived)
-            stats.loss = Math.max(
-              0,
-              (100 * r.packetsLost) / (r.packetsLost + r.packetsReceived),
-            );
+            stats.loss = Math.max(0, (100 * r.packetsLost) / (r.packetsLost + r.packetsReceived));
         }
-        if (r.type === "media-source" && r.kind === "audio")
-          stats.localSpeech = r.audioLevel > 0.025;
+        if (r.type === "media-source" && r.kind === "audio") stats.localSpeech = r.audioLevel > 0.025;
       });
       this.update({ stats });
     } catch {

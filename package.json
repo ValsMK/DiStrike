@@ -9,6 +9,8 @@
     "build": "npm run typecheck && vite build",
     "test": "node --test tests/*.test.mjs",
     "test:e2e": "node tests/pair.mjs",
+    "test:ui": "node tests/ui.mjs",
+    "test:desktop": "node tests/ui.mjs --native",
     "signal": "node server/index.mjs",
     "tauri": "tauri",
     "desktop": "tauri dev",

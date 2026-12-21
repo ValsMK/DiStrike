@@ -5,22 +5,14 @@ export function base64(buf: ArrayBuffer) {
   return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/g, "");
 }
 export function bytes(s: string) {
-  if (!/^[a-zA-Z0-9_-]+$/.test(s) || s.length > 65536)
-    throw Error("Неверный формат кода");
-  return Uint8Array.from(
-    atob(s.replaceAll("-", "+").replaceAll("_", "/")),
-    (c) => c.charCodeAt(0),
-  );
+  if (!/^[a-zA-Z0-9_-]+$/.test(s) || s.length > 65536) throw Error("Неверный формат кода");
+  return Uint8Array.from(atob(s.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
 }
 export function randomKey() {
   return base64(crypto.getRandomValues(new Uint8Array(32)).buffer);
 }
 export function keyId(id: unknown): id is string {
-  return (
-    typeof id === "string" &&
-    /^[a-zA-Z0-9_-]{43}$/.test(id) &&
-    base64(bytes(id).buffer) === id
-  );
+  return typeof id === "string" && /^[a-zA-Z0-9_-]{43}$/.test(id) && base64(bytes(id).buffer) === id;
 }
 export function parseSocket(input: string) {
   if (input.length > 256) throw Error("Слишком длинный адрес");
@@ -37,14 +29,11 @@ export function parseSocket(input: string) {
   return url.href;
 }
 export async function pack(s: string) {
-  const stream = new Blob([s])
-    .stream()
-    .pipeThrough(new CompressionStream("deflate-raw"));
+  const stream = new Blob([s]).stream().pipeThrough(new CompressionStream("deflate-raw"));
   return "DS1." + base64(await new Response(stream).arrayBuffer());
 }
 export async function unpack(code: string) {
-  if (!code.startsWith("DS1.") || code.length > 50000)
-    throw Error("Нужен код DiStrike");
+  if (!code.startsWith("DS1.") || code.length > 50000) throw Error("Нужен код DiStrike");
   const rdr = new Blob([bytes(code.slice(4))])
     .stream()
     .pipeThrough(new DecompressionStream("deflate-raw"))
