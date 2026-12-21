@@ -63,7 +63,7 @@ export function Invitation({
         {active && (
           <div className="row text-violet-300">
             <LoaderCircle className="animate-spin" />
-            {statusLabel[s.status]}
+            {answer ? "Ожидаем, пока друг введёт ответ" : statusLabel[s.status]}
           </div>
         )}
         {!active && mode === "create" && (
@@ -96,6 +96,11 @@ export function Invitation({
               />
             </label>
             <CopyText value={s.code} title={answer ? "Скопировать ответ" : "Скопировать приглашение"} />
+            {answer && (
+              <p className="hint">
+                Контакт сохранён. Отправьте ответ другу и оставьте приложение открытым до подключения.
+              </p>
+            )}
           </>
         )}
         {((!active && mode === "enter") || response) && (

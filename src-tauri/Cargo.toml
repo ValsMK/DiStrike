@@ -1,6 +1,6 @@
 [package]
 name = "distrike"
-version = "0.1.0"
+version = "0.1.1"
 description = "DiStrike — голос и сообщения для друзей"
 edition = "2024"
 publish = false

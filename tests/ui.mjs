@@ -131,7 +131,11 @@ try {
     await click(p, "Подключиться");
   };
   await submit(b, first);
-  await submit(a, await get(b));
+  const answer = await get(b);
+  await b.getByText("Ожидаем, пока друг введёт ответ").waitFor();
+  await b.locator(".channels .person").filter({ hasText: "Орион" }).getByText("Не подключён").waitFor();
+  assert.equal(await b.locator(".members-list .person").count(), 1);
+  await submit(a, answer);
   for (const p of [a, b]) await p.locator(".thread").waitFor();
   await send(a, "Ты на связи?");
   await b.getByText("Ты на связи?", { exact: true }).waitFor();
