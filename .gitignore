@@ -1,0 +1,13 @@
+node_modules/
+dist/
+artifacts/
+test-results/
+playwright-report/
+src-tauri/target/
+src-tauri/gen/
+*.log
+*.db*
+.env*
+*.pem
+.vscode/
+.DS_Store
