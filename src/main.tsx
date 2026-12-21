@@ -118,6 +118,7 @@ function App() {
         profile.avatar = number % 6;
         await repo.profile(profile);
       }
+      const remember = (p: Address) => people((old) => [p, ...old.filter((a) => a.id !== p.id)]);
       client = new Peer(profile, loadPrefs(), {
         change: (state) => {
           rerender((n) => n + 1);
@@ -126,8 +127,9 @@ function App() {
         },
         error: showError,
         refresh,
+        contact: remember,
         online: (p) => {
-          people((old) => [p, ...old.filter((a) => a.id !== p.id)]);
+          remember(p);
           modal((old) => (old === "create" || old === "enter" ? undefined : old));
           pin(undefined);
           warn("");

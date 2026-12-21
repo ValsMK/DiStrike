@@ -43,6 +43,7 @@ type Hooks = {
   change: (s: State) => void;
   error: (e: unknown) => void;
   refresh: (id: string) => void;
+  contact?: (profile: Address) => void;
   online: (p: Address) => void;
 };
 type Route = { url: string; owner: string; secret: string };
@@ -116,6 +117,7 @@ export class Peer {
     this.drop();
     this.update({
       ...initial,
+      localOnly: false,
       mute: this.state.mute,
       deaf: this.state.deaf,
       peer: undefined,
@@ -131,7 +133,11 @@ export class Peer {
     if (pc !== this.pc) return;
     if (!this.route)
       return this.fail(
-        Error("Связь прервалась. Обменяйтесь кодами ещё раз. При проблемах с NAT укажите TURN."),
+        Error(
+          this.state.status === "online"
+            ? "Связь прервалась. Для повторного подключения обменяйтесь новыми кодами."
+            : "Не удалось открыть канал связи. Проверьте сеть и настройки STUN или TURN.",
+        ),
       );
     this.drop();
     this.update({
@@ -153,6 +159,9 @@ export class Peer {
     this.update({ status: "creating", peer: undefined, localOnly: false });
     pc.onconnectionstatechange = () => {
       if (pc !== this.pc) return;
+      // ICE can fail before the host pastes the answer, then recover on an
+      // incoming check. Keep this transport alive until the manual deadline.
+      if (!this.route && this.state.status !== "online") return;
       if (pc.connectionState === "failed") this.lost(pc);
       if (pc.connectionState === "disconnected") {
         window.setTimeout(() => {
@@ -206,7 +215,7 @@ export class Peer {
       sdp,
     });
   }
-  private timeout(pc: RTCPeerConnection, ms: number) {
+  private timeout(pc: RTCPeerConnection, ms: number, waitingForCode = false) {
     clearTimeout(this.connectTimer);
     this.connectTimer = window.setTimeout(() => {
       if (this.pc !== pc || this.state.status === "online") return;
@@ -214,9 +223,9 @@ export class Peer {
       else
         this.fail(
           Error(
-            ms === ttl
-              ? "Время ожидания кода истекло"
-              : "Не удалось установить связь. Проверьте адрес STUN и попробуйте TURN.",
+            waitingForCode
+              ? "Время действия приглашения истекло. Создайте новый код."
+              : "Связь не установлена. Проверьте STUN или настройте TURN. Контакт сохранён.",
           ),
         );
     }, ms);
@@ -226,21 +235,32 @@ export class Peer {
     this.nonce = randomKey();
     const data = await this.local(pc, await pc.createOffer(), this.pin ?? "");
     if (!data || this.pc !== pc) return;
-    this.timeout(pc, this.route ? 30000 : ttl);
+    this.timeout(pc, this.route ? 30000 : ttl, !this.route);
     this.update({ status: "waiting" });
     return data;
+  }
+  private async applyRemote(pc: RTCPeerConnection, info: Session) {
+    await pc.setRemoteDescription({ type: info.type, sdp: info.sdp });
+    if (pc !== this.pc) return false;
+    // A verified, explicitly entered code identifies a contact even if
+    // there is no usable ICE route. It does not imply online presence.
+    if (!this.route) {
+      await repo.remember(info.from);
+      this.hooks.contact?.(info.from);
+    }
+    return pc === this.pc;
   }
   private async answer(info: Session) {
     const pc = this.create(false);
     this.nonce = info.nonce;
     this.update({ peer: info.from });
-    await pc.setRemoteDescription({ type: "offer", sdp: info.sdp });
+    if (!(await this.applyRemote(pc, info))) return;
     const trans = pc.getTransceivers().find((t) => t.receiver.track.kind === "audio");
     if (!trans) throw Error("В приглашении нет голосового канала");
     trans.direction = "sendrecv";
     const data = await this.local(pc, await pc.createAnswer(), info.from.id);
     if (!data || pc !== this.pc) return;
-    this.timeout(pc, this.route ? 30000 : ttl);
+    this.timeout(pc, this.route ? 30000 : Math.min(ttl, info.expires - Date.now()), !this.route);
     this.update({ status: "connecting" });
     return data;
   }
@@ -253,9 +273,9 @@ export class Peer {
       Date.now() - this.since > ttl
     )
       throw Error("Приглашение больше не активно");
-    this.update({ peer: info.from, status: "connecting" });
-    await pc.setRemoteDescription({ type: "answer", sdp: info.sdp });
-    if (pc === this.pc) this.timeout(pc, 30000);
+    clearTimeout(this.connectTimer);
+    this.update({ peer: info.from, status: "connecting", code: "" });
+    if (await this.applyRemote(pc, info)) this.timeout(pc, 30000);
   }
   async begin(pin?: string) {
     this.close();
@@ -418,8 +438,8 @@ export class Peer {
       if (!trans) return this.fail(Error("Нет аудиоканала"));
       this.voice.connect(trans);
       this.update({ status: "online", code: "" });
-      repo
-        .remember(peer)
+      const saved = this.route ? repo.remember(peer) : Promise.resolve();
+      saved
         .then(() => {
           if (pc === this.pc) {
             this.hooks.online(peer);

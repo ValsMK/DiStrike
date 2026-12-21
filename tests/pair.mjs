@@ -69,13 +69,38 @@ try {
     }
     if (!invalid) throw Error("Forged signature accepted");
   }, offer);
+  // Simulate one-way reachability. The guest cannot reach the advertised
+  // address until the host pastes the answer and starts its own ICE checks.
+  const delayedOffer = await a.evaluate(async (code) => {
+    const { pack, unpack } = await import("/src/encoding.ts");
+    const { seal, verify } = await import("/src/protocol.ts");
+    const info = await verify(await unpack(code), "test-recipient");
+    info.sdp = info.sdp.replace(
+      /^a=candidate:.*\r\n/gm,
+      "a=candidate:1 1 udp 2122260223 127.0.0.1 59978 typ host generation 0\r\n",
+    );
+    return pack(await seal(info));
+  }, offer);
   const answer = await b.evaluate(async (code) => {
     await p.accept(code);
+    const link = p.pc;
+    link.addEventListener("connectionstatechange", () => {
+      if (link.connectionState === "failed" || link.connectionState === "closed")
+        window.firstCheckFailed = true;
+    });
     return p.state.code;
-  }, offer);
+  }, delayedOffer);
+  await b.waitForFunction(() => window.firstCheckFailed, undefined, { timeout: 45000 });
+  assert.equal(
+    await b.evaluate(() => p.state.status),
+    "connecting",
+    "the answer must survive early ICE failure",
+  );
+  assert.ok(await b.evaluate((str) => p.state.code === str, answer), "the same answer must still work");
+  assert.equal(await b.evaluate(async () => (await db.contacts()).length), 1);
   await a.evaluate((code) => p.accept(code), answer);
   await both(() => p.state.status === "online");
-  console.log("SDP validated, manual ICE connected");
+  console.log("SDP validated, delayed manual answer connected after initial ICE failure");
   const save = async (page, body) =>
     page.evaluate(async (body) => {
       const peer = (await db.contacts())[0].id;
