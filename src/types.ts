@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 export type Address = { id: string; name: string; avatar: number };
 export type Line = {
   id: string;
@@ -22,6 +23,7 @@ export type Preferences = AudioPrefs & {
   username: string;
   password: string;
   relay: boolean;
+  autoTurn: boolean;
 };
 export const defaults: Preferences = {
   input: "",
@@ -36,19 +38,26 @@ export const defaults: Preferences = {
   username: "",
   password: "",
   relay: false,
+  autoTurn: isTauri(),
 };
 export function loadPrefs(): Preferences {
   try {
+    const saved = JSON.parse(localStorage.getItem("prefs") ?? "{}");
     return {
       ...defaults,
-      ...JSON.parse(localStorage.getItem("prefs") ?? "{}"),
+      // Respect users who deliberately disabled external servers in a previous build.
+      autoTurn: defaults.autoTurn && saved.stun !== "",
+      ...saved,
       password: "",
     };
   } catch {
     return defaults;
   }
 }
-export function ice(p: Preferences): RTCConfiguration {
+export function builtIn(p: Preferences) {
+  return isTauri() && p.autoTurn && !p.turn;
+}
+export function ice(p: Preferences, local?: RTCIceServer): RTCConfiguration {
   const iceServers: RTCIceServer[] = [];
   if (p.stun && !p.relay) {
     const urls = [...new Set(p.stun.trim().split(/[,;\s]+/))];
@@ -71,7 +80,8 @@ export function ice(p: Preferences): RTCConfiguration {
       credential: p.password,
     });
   }
-  if (p.relay && !p.turn) throw Error("Укажите TURN или отключите режим «Только TURN»");
+  if (local) iceServers.push(local);
+  if (p.relay && !p.turn && !builtIn(p)) throw Error("Укажите TURN или отключите режим «Только TURN»");
   return {
     iceServers,
     iceTransportPolicy: p.relay ? "relay" : "all",

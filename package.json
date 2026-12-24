@@ -1,6 +1,6 @@
 {
   "name": "distrike",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "test:relay": "cargo build --locked --manifest-path tests/relay/Cargo.toml && node tests/pair.mjs --relay",
     "test:ui": "node tests/ui.mjs",
     "test:desktop": "node tests/ui.mjs --native",
+    "test:iroh": "node tests/ui.mjs --native --iroh",
     "signal": "node server/index.mjs",
     "tauri": "tauri",
     "desktop": "tauri dev",

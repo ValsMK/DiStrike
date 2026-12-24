@@ -24,7 +24,7 @@ export function NetworkCheck({ prefs }: { prefs: Preferences }) {
     fail("");
     wait(false);
     return () => controller.current?.abort();
-  }, [prefs.stun, prefs.turn, prefs.username, prefs.password, prefs.relay]);
+  }, [prefs.stun, prefs.turn, prefs.username, prefs.password, prefs.relay, prefs.autoTurn]);
   async function check() {
     const request = new AbortController();
     controller.current = request;

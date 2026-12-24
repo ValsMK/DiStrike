@@ -6,6 +6,7 @@ import { readInvite, makeCard } from "./protocol";
 import { keyId } from "./encoding";
 import { Avatar } from "./art";
 import type { Address } from "./types";
+import { builtIn } from "./types";
 
 export function Invitation({
   peer,
@@ -255,6 +256,15 @@ export function Invitation({
           </>
         )}
         {error && <p className="warning">{error}</p>}
+        {!active && builtIn(peer.prefs) && !isCard && (
+          <div className="hint">
+            При подключении доступен встроенный TURN через iroh. Оба приложения должны быть версии 0.1.3
+            или новее. Ретрансляторы видят IP.
+          </div>
+        )}
+        {active && s.report?.bridge === "unavailable" && (
+          <p className="warning">Встроенный TURN недоступен. Пробуем прямой путь.</p>
+        )}
         {active && s.report?.iceState === "failed" ? (
           <div className="issue">
             <p>

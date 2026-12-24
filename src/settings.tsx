@@ -9,6 +9,7 @@ import { CopyText, describe, Modal } from "./ui";
 import { repo } from "./store";
 import type { Peer } from "./peer";
 import { NetworkCheck } from "./diagnostics";
+import { isTauri } from "@tauri-apps/api/core";
 
 function MicCheck({ prefs, refresh }: { prefs: Preferences; refresh: () => void }) {
   const [enabled, set] = useState(false),
@@ -117,7 +118,7 @@ export function Settings({
       </label>
     );
   }
-  function check(id: "aec" | "agc" | "ns" | "relay", label: string) {
+  function check(id: "aec" | "agc" | "ns" | "relay" | "autoTurn", label: string) {
     return (
       <label className="between">
         {label}
@@ -271,15 +272,31 @@ export function Settings({
                 Добавить STUN Cloudflare
               </button>
             )}
-            {field("turn", "TURN · при проблемах с NAT", "turns:сервер:443?transport=tcp")}
-            <div className="grid grid-cols-2 gap-3">
-              {field("username", "Логин TURN")}
-              {field("password", "Пароль TURN")}
-            </div>
+            {isTauri() && !prefs.turn && (
+              <>
+                {check("autoTurn", "Встроенный TURN через iroh")}
+                <p className="hint">
+                  Для двух клиентов от 0.1.3. Ретрансляторы iroh видят IP и объём трафика. Пароль
+                  создаётся автоматически. Для изолированной сети отключите этот режим и очистите STUN.
+                </p>
+              </>
+            )}
+            {field("turn", "Свой TURN · заменяет встроенный", "turns:сервер:443?transport=tcp")}
+            {(prefs.turn || !prefs.autoTurn) && (
+              <>
+                <div className="grid grid-cols-2 gap-3">
+                  {field("username", "Логин TURN")}
+                  {field("password", "Пароль TURN")}
+                </div>
+                <p className="hint">
+                  Пароль своего TURN хранится в памяти до выхода. Для UDP и TLS можно указать два адреса
+                  с общим логином через запятую.
+                </p>
+              </>
+            )}
             {check("relay", "Только через TURN")}
             <p className="hint">
-              Параметры применятся к новому соединению. Пароль TURN хранится в памяти до выхода. Для UDP
-              и TLS можно указать два адреса TURN с общим логином через запятую.
+              По умолчанию WebRTC предпочитает прямой путь. Изменения применятся к новому подключению.
             </p>
             <NetworkCheck prefs={prefs} />
           </div>

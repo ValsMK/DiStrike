@@ -1,6 +1,7 @@
 import { base64, bytes, keyId, utf, parseSocket } from "./encoding";
 import type { Address } from "./types";
 import { repo } from "./store";
+import { validRoute, type RelayRoute } from "./relay";
 
 export type Session = {
   type: "offer" | "answer";
@@ -9,6 +10,7 @@ export type Session = {
   nonce: string;
   expires: number;
   sdp: string;
+  bridge?: RelayRoute;
 };
 export async function seal(info: Session) {
   const payload = "DiStrike/1/SDP:" + JSON.stringify(info);
@@ -68,6 +70,7 @@ export async function verify(raw: string, me: string, pin?: string, nonce?: stri
   const { from, to, type, sdp, expires } = data;
   if (
     !validAddress(from) ||
+    (data.bridge !== undefined && !validRoute(data.bridge)) ||
     !keyId(data.nonce) ||
     !Number.isSafeInteger(expires) ||
     expires < Date.now() ||

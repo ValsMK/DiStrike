@@ -12,6 +12,8 @@ import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
 
 const native = process.argv.includes("--native");
+const viaIroh = native && process.argv.includes("--iroh");
+const mixed = viaIroh && process.argv.includes("--mixed");
 const scope = native ? "desktop" : "web";
 const args = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--mute-audio"];
 const browsers = [],
@@ -66,7 +68,7 @@ async function instance() {
     page = await browser.newPage({ viewport: { width: 1260, height: 810 } });
     await page.goto(web.resolvedUrls.local[0]);
   }
-  page.setDefaultTimeout(12500);
+  page.setDefaultTimeout(viaIroh ? 48000 : 16000);
   page.on("pageerror", (e) => issues.push(e.message));
   page.on("console", (m) => {
     if (m.type() === "error") console.log(m.text().slice(0, 200));
@@ -79,6 +81,7 @@ const btn = (page, title) => page.getByRole("button", { name: title, exact: true
 const click = (page, title) => btn(page, title).click();
 const snap = (p, name) => p.screenshot({ path: "test-results/" + scope + "-" + name + ".png" });
 const check = async (page, name) => {
+  const force = viaIroh && (!mixed || name === "Орион");
   await page.locator(".who").click();
   await page.getByLabel("Отображаемое имя").fill(name);
   await click(page, name === "Ветер" ? "Аватар 3" : "Аватар 1");
@@ -86,10 +89,21 @@ const check = async (page, name) => {
   await click(page, "Диагностика подключения");
   await click(page, "Настройки сети");
   await page.getByLabel(/^STUN/).fill("");
+  if (native) {
+    const builtin = page.getByLabel("Встроенный TURN через iroh");
+    assert.ok(await builtin.isChecked());
+    if (force) await page.getByLabel("Только через TURN").check();
+    if (!viaIroh) await builtin.uncheck();
+  }
   await click(page, "Проверить сеть");
   await page.locator(".network-report").waitFor();
   const report = await page.locator(".network-report pre").textContent();
-  assert.match(report, /STUN 0 · TURN 0/);
+  assert.match(report, viaIroh ? /STUN 0 · TURN 1/ : /STUN 0 · TURN 0/);
+  if (viaIroh) {
+    assert.match(report, /iroh ready/);
+    assert.match(report, force ? /local 0 \/ 0 \/ [1-9]/ : /local \d+ \/ 0 \/ [1-9]/);
+    console.log("native TURN allocation obtained, public iroh relay connected");
+  }
   assert.doesNotMatch(report, /candidate:|\d+\.\d+\.\d+\.\d+/);
   await click(page, "Сохранить");
 };
@@ -170,16 +184,38 @@ try {
   };
   await submit(b, first);
   const answer = await get(b);
+  if (viaIroh) await delay(mixed ? 45000 : 22000);
   await b.getByText("Ожидаем, пока друг введёт ответ").waitFor();
   await b.locator(".channels .person").filter({ hasText: "Орион" }).getByText("Не подключён").waitFor();
   assert.equal(await b.locator(".members-list .person").count(), 1);
   await submit(a, answer);
   for (const p of [a, b]) await p.locator(".thread").waitFor();
+  if (viaIroh) {
+    for (const p of [a, b])
+      await p.waitForFunction(async () => {
+        const stats = await window.testPeer.getStats();
+        return [...stats.values()].some(
+          (s) =>
+            s.type === "candidate-pair" &&
+            s.state === "succeeded" &&
+            s.nominated &&
+            stats.get(s.localCandidateId)?.candidateType === "relay" &&
+            stats.get(s.remoteCandidateId)?.candidateType === "relay",
+        );
+      });
+    console.log("confirmed two nominated TURN-only pairs after delayed answer");
+  }
   await send(a, "Ты на связи?");
   await b.getByText("Ты на связи?", { exact: true }).waitFor();
+  if (viaIroh) {
+    const body = "Длинное сообщение для проверки передачи через TURN. ".repeat(45);
+    await send(a, body.trim());
+    await b.getByText(body.trim(), { exact: true }).waitFor();
+    console.log("large SCTP message received over TURN");
+  }
   await send(b, "Да, всё слышно?");
   await a.getByText("Да, всё слышно?", { exact: true }).waitFor();
-  await a.locator("[title=Доставлено]").waitFor();
+  await a.locator("[title=Доставлено]").nth(viaIroh ? 1 : 0).waitFor();
   console.log("invite via UI, bidirectional messages and ACK");
   for (const p of [a, b]) await click(p, "Войти в голосовой чат");
   for (const p of [a, b])
@@ -237,6 +273,33 @@ try {
   console.log("persisted history and search, no page errors");
 } catch (err) {
   console.error(issues);
+  if (viaIroh)
+    for (const p of [a, b])
+      if (p)
+        console.log(
+          await p
+            .evaluate(async () => {
+              const pc = window.testPeer;
+              const pairs = [];
+              for (const r of (await pc?.getStats())?.values() ?? [])
+                if (r.type === "candidate-pair")
+                  pairs.push({
+                    state: r.state,
+                    sent: r.requestsSent,
+                    recv: r.requestsReceived,
+                    responses: r.responsesReceived,
+                    nominated: r.nominated,
+                  });
+              return {
+                connection: pc?.connectionState,
+                ice: pc?.iceConnectionState,
+                pairs: pairs.slice(0, 8),
+                status: document.querySelector(".network-report pre")?.textContent,
+                warning: document.querySelector(".warning,.issue")?.textContent?.slice(0, 175),
+              };
+            })
+            .catch(() => "no diagnostics"),
+        );
   for (const [i, page] of [a, b].entries()) if (page) await snap(page, "error" + i).catch(() => {});
   throw err;
 } finally {
