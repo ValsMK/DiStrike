@@ -24,6 +24,33 @@ dialog::backdrop {
 .sheet {
   padding: 22px 26px 26px;
 }
+.friend-card,
+.issue {
+  border: 1px solid #ffffff12;
+  padding: 13px;
+  border-radius: 12px;
+  background: #ffffff04;
+}
+.friend-card input[readonly] {
+  font:
+    12px Consolas,
+    monospace;
+  color: #bdb2fa;
+  text-overflow: ellipsis;
+  margin-top: 12px;
+}
+.call-heading {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.issue {
+  background: #eeac4810;
+  border-color: #eeac4833;
+}
+.issue p {
+  color: #ffd9ac;
+  margin-bottom: 8px;
+}
 .sheet h2 {
   font-size: 20px;
   overflow-wrap: anywhere;

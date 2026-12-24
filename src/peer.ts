@@ -1,9 +1,10 @@
 import type { Address, Preferences } from "./types";
 import { ice } from "./types";
+import { advice, candidateCounts, collect, trackErrors, type Report } from "./network";
 import { repo } from "./store";
 import { Voice } from "./audio";
 import { pack, unpack, randomKey, utf } from "./encoding";
-import { verify, seal, mailbox, invite, readInvite, type Session } from "./protocol";
+import { verify, seal, mailbox, invite, readInvite, readCard, type Session } from "./protocol";
 
 type Statistics = {
   rtt?: number;
@@ -15,6 +16,8 @@ type Statistics = {
   remoteSpeech: boolean;
 };
 type State = {
+  issue?: string;
+  report?: Report;
   localOnly?: boolean;
   status: "idle" | "creating" | "waiting" | "connecting" | "online" | "reconnecting" | "failed";
   code: string;
@@ -72,6 +75,8 @@ export class Peer {
   private sent = new Set<string>();
   private queue: Promise<void> = Promise.resolve();
   private statsBusy = false;
+  private gathering = new AbortController();
+  private iceErrors = new Set<number>();
   private update(patch: Partial<State>) {
     this.state = { ...this.state, ...patch };
     this.hooks.change(this.state);
@@ -91,6 +96,7 @@ export class Peer {
     this.prefs = prefs;
   }
   private drop() {
+    this.gathering.abort();
     clearTimeout(this.connectTimer);
     clearInterval(this.statsTimer);
     clearTimeout(this.typingTimer);
@@ -117,6 +123,8 @@ export class Peer {
     this.drop();
     this.update({
       ...initial,
+      issue: undefined,
+      report: undefined,
       localOnly: false,
       mute: this.state.mute,
       deaf: this.state.deaf,
@@ -125,8 +133,16 @@ export class Peer {
     });
   }
   private fail(e: unknown) {
+    const report = this.state.report;
+    const issue =
+      e instanceof Error &&
+      !(e instanceof DOMException) &&
+      !(e instanceof TypeError) &&
+      !(e instanceof SyntaxError)
+        ? e.message
+        : "Не получилось установить соединение. Проверьте параметры сети.";
     this.close();
-    this.update({ status: "failed" });
+    this.update({ status: "failed", issue, report });
     this.hooks.error(e);
   }
   private lost(pc: RTCPeerConnection) {
@@ -155,8 +171,14 @@ export class Peer {
   private create(initiator: boolean) {
     this.drop();
     const pc = (this.pc = new RTCPeerConnection(ice(this.prefs)));
+    this.gathering = new AbortController();
+    this.iceErrors = trackErrors(pc);
+    pc.oniceconnectionstatechange = () => {
+      if (pc === this.pc && this.state.report)
+        this.update({ report: { ...this.state.report, iceState: pc.iceConnectionState } });
+    };
     this.since = Date.now();
-    this.update({ status: "creating", peer: undefined, localOnly: false });
+    this.update({ status: "creating", peer: undefined, localOnly: false, report: undefined });
     pc.onconnectionstatechange = () => {
       if (pc !== this.pc) return;
       // ICE can fail before the host pastes the answer, then recover on an
@@ -188,24 +210,18 @@ export class Peer {
     return pc;
   }
   private async local(pc: RTCPeerConnection, desc: RTCSessionDescriptionInit, to: string) {
-    await pc.setLocalDescription(desc);
-    if (pc.iceGatheringState !== "complete") {
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          pc.onicegatheringstatechange = null;
-          resolve();
-        };
-        const timer = window.setTimeout(done, 5000);
-        pc.onicegatheringstatechange = () => {
-          if (pc.iceGatheringState === "complete") done();
-        };
-      });
-    }
     if (pc !== this.pc) return;
-    const sdp = pc.localDescription!.sdp;
-    if (!sdp.includes("a=candidate:")) throw Error("ICE не нашёл адресов. Проверьте сеть и TURN.");
-    this.update({ localOnly: !sdp.includes(" typ srflx") && !sdp.includes(" typ relay") });
+    const result = await collect(pc, desc, this.prefs, this.iceErrors, this.gathering.signal).catch(
+      (e) => {
+        if (pc === this.pc) throw e;
+      },
+    );
+    if (!result) return;
+    if (pc !== this.pc) return;
+    const { sdp, report } = result;
+    if (pc.remoteDescription) report.remote = candidateCounts(pc.remoteDescription.sdp);
+    this.update({ report, localOnly: !report.local.srflx && !report.local.relay });
+    if (!report.local.host && !report.local.srflx && !report.local.relay) throw Error(advice(report));
     return seal({
       type: desc.type as Session["type"],
       from: this.me,
@@ -242,13 +258,18 @@ export class Peer {
   private async applyRemote(pc: RTCPeerConnection, info: Session) {
     await pc.setRemoteDescription({ type: info.type, sdp: info.sdp });
     if (pc !== this.pc) return false;
-    // A verified, explicitly entered code identifies a contact even if
-    // there is no usable ICE route. It does not imply online presence.
-    if (!this.route) {
-      await repo.remember(info.from);
-      this.hooks.contact?.(info.from);
-    }
-    return pc === this.pc;
+    if (this.state.report)
+      this.update({ report: { ...this.state.report, remote: candidateCounts(info.sdp) } });
+    return true;
+  }
+  private async remember(profile: Address) {
+    await repo.remember(profile);
+    this.hooks.contact?.(profile);
+  }
+  async addFriend(code: string, pin?: string) {
+    const profile = await readCard(code, this.me.id, pin);
+    await this.remember(profile);
+    return profile;
   }
   private async answer(info: Session) {
     const pc = this.create(false);
@@ -314,17 +335,37 @@ export class Peer {
       this.route = route;
       this.pin = route.owner;
       this.update({ status: "connecting" });
-      await this.dial(route);
+      try {
+        await this.dial(route);
+      } catch (e) {
+        if (this.route === route) this.fail(e);
+      }
       return;
     }
-    const info = await verify(
-      await unpack(code),
-      this.me.id,
-      expect ? this.pin : pin,
-      expect ? this.nonce : undefined,
-    );
+    const previous = this.pc;
+    const pendingNonce = this.nonce;
+    const raw = await unpack(code);
+    let info: Session;
     try {
-      if (expect) await this.finish(info);
+      info = await verify(raw, this.me.id, expect ? this.pin : pin, expect ? pendingNonce : undefined);
+    } catch (error) {
+      if (!expect) throw error;
+      // Simultaneous offers. Both parties keep the same offer. Never relax
+      // nonce or recipient checks for an answer from another session.
+      info = await verify(raw, this.me.id, this.pin).catch(() => {
+        throw error;
+      });
+    }
+    if (previous !== this.pc || this.nonce !== pendingNonce) return;
+    // The user's explicit, signed exchange can succeed even without ICE.
+    await this.remember(info.from);
+    if (previous !== this.pc || this.nonce !== pendingNonce) return;
+    if (expect && info.type === "offer" && this.me.id < info.from.id)
+      throw Error(
+        "Вы оба создали приглашение. Контакт сохранён. Отправьте свой код другу и дождитесь его ответного кода.",
+      );
+    try {
+      if (info.type === "answer") await this.finish(info);
       else {
         this.close();
         this.pin = info.from.id;

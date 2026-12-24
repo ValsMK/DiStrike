@@ -158,7 +158,9 @@ pub fn save_profile(store: State<'_, Store>, profile: Profile) -> Result<()> {
 }
 #[tauri::command]
 pub fn sign_session(store: State<'_, Store>, payload: String) -> Result<String> {
-    if payload.len() > 32768 || !payload.starts_with("DiStrike/1/SDP:") {
+    let session = payload.starts_with("DiStrike/1/SDP:") && payload.len() <= 32768;
+    let contact = payload.starts_with("DiStrike/1/Contact:") && payload.len() <= 512;
+    if !session && !contact {
         return Err("Неверный формат сессии".into());
     }
     Ok(B64.encode(store.key.sign(payload.as_bytes()).to_bytes()))
