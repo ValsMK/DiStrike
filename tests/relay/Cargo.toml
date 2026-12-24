@@ -1,0 +1,13 @@
+[package]
+name = "distrike-test-relay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+turn = "=0.17.4"
+webrtc-util = {version = "=0.17.4", default-features=false,features=["conn","vnet"]}
+tokio = {version="1",features=["rt","net","macros","time"]}
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features=["Win32_Networking_WinSock","Win32_System_IO"] }

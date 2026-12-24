@@ -86,6 +86,11 @@ const check = async (page, name) => {
   await click(page, "Диагностика подключения");
   await click(page, "Настройки сети");
   await page.getByLabel(/^STUN/).fill("");
+  await click(page, "Проверить сеть");
+  await page.locator(".network-report").waitFor();
+  const report = await page.locator(".network-report pre").textContent();
+  assert.match(report, /STUN 0 · TURN 0/);
+  assert.doesNotMatch(report, /candidate:|\d+\.\d+\.\d+\.\d+/);
   await click(page, "Сохранить");
 };
 async function send(p, body) {
@@ -106,6 +111,39 @@ try {
   b = await instance();
   await check(a, "Орион");
   await check(b, "Ветер");
+  const cards = [];
+  for (const p of [a, b]) {
+    await p.evaluate(() => {
+      window.rtcCalls = 0;
+      window.RTCPeerConnection = class {
+        constructor() {
+          window.rtcCalls++;
+          throw new Error("WebRTC unavailable");
+        }
+      };
+    });
+    if (!native) await p.context().setOffline(true);
+    await p.locator(".system").getByText("Добавить друга").click();
+    const card = await p.getByLabel("Мой код друга", { exact: true }).inputValue();
+    assert.match(card, /^DSF1\./);
+    cards.push(card);
+  }
+  await snap(a, "friend");
+  for (const [i, p] of [a, b].entries()) {
+    const dialog = p.locator("dialog");
+    await dialog.getByText("Ввести код", { exact: true }).click();
+    await p.getByLabel("Входящий код", { exact: true }).fill(cards[1 - i]);
+    await dialog.getByRole("button", { name: "Добавить друга", exact: true }).click();
+    await dialog.getByText("Контакт сохранён").waitFor();
+    await click(p, "Открыть диалог");
+    await p.locator(".thread").waitFor();
+    assert.equal(await p.evaluate(() => window.rtcCalls), 0);
+    if (!native) await p.context().setOffline(false);
+    await p.reload();
+    await p.locator(".channels .person").getByText("Не подключён").waitFor();
+    assert.equal(await p.locator(".channels .person").count(), 1);
+  }
+  console.log("both friends persisted without WebRTC across reload; network report omits IPs");
   await send(a, "Моя заметка");
   await a.reload();
   await a.getByText("Моя заметка", { exact: true }).waitFor();
@@ -121,7 +159,7 @@ try {
         }
       };
     });
-  await a.locator(".system").getByText("Пригласить друга").click();
+  await a.locator(".system").getByText("Добавить друга").click();
   await click(a, "Создать приглашение");
   const get = (p) => p.getByLabel("Исходящий код", { exact: true }).inputValue();
   const first = await get(a);

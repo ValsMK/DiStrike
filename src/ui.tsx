@@ -4,6 +4,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Avatar } from "./art";
 import type { Address } from "./types";
+import { version } from "../package.json";
 
 export const statusLabel = {
   idle: "Нет соединения",
@@ -50,7 +51,7 @@ export function TitleBar() {
     <header className="titlebar" data-tauri-drag-region>
       <span data-tauri-drag-region>
         <img src="/logo.svg" alt="" />
-        DiStrike
+        DiStrike <small data-tauri-drag-region>v{version}</small>
       </span>
       {win && (
         <div className="flex">
@@ -104,12 +105,20 @@ export function Modal({
     </dialog>
   );
 }
-export function CopyText({ value, title = "Скопировать" }: { value: string; title?: string }) {
+export function CopyText({
+  value,
+  title = "Скопировать",
+  primary = false,
+}: {
+  value: string;
+  title?: string;
+  primary?: boolean;
+}) {
   const [state, set] = useState(0);
   return (
     <button
       type="button"
-      className="btn secondary"
+      className={primary ? "btn primary" : "btn secondary"}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(value);

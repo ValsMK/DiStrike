@@ -8,6 +8,7 @@ import { validName } from "./protocol";
 import { CopyText, describe, Modal } from "./ui";
 import { repo } from "./store";
 import type { Peer } from "./peer";
+import { NetworkCheck } from "./diagnostics";
 
 function MicCheck({ prefs, refresh }: { prefs: Preferences; refresh: () => void }) {
   const [enabled, set] = useState(false),
@@ -252,6 +253,24 @@ export function Settings({
               приглашению.
             </p>
             {field("stun", "STUN · очистите для локальной сети", "stun:сервер:3478")}
+            <p className="hint">
+              Можно перечислить несколько адресов через запятую. Серверы видят ваш IP при проверке и
+              подключении.
+            </p>
+            {!prefs.relay && !prefs.stun.includes("stun.cloudflare.com") && (
+              <button
+                type="button"
+                className="link"
+                onClick={() =>
+                  update({
+                    ...prefs,
+                    stun: [prefs.stun, "stun:stun.cloudflare.com:3478"].filter(Boolean).join(","),
+                  })
+                }
+              >
+                Добавить STUN Cloudflare
+              </button>
+            )}
             {field("turn", "TURN · при проблемах с NAT", "turns:сервер:443?transport=tcp")}
             <div className="grid grid-cols-2 gap-3">
               {field("username", "Логин TURN")}
@@ -259,9 +278,10 @@ export function Settings({
             </div>
             {check("relay", "Только через TURN")}
             <p className="hint">
-              Параметры применятся к новому соединению. Пароль TURN хранится в памяти до выхода. STUN и
-              TURN видят ваш IP.
+              Параметры применятся к новому соединению. Пароль TURN хранится в памяти до выхода. Для UDP
+              и TLS можно указать два адреса TURN с общим логином через запятую.
             </p>
+            <NetworkCheck prefs={prefs} />
           </div>
         )}
         {error && <p className="warning">{error}</p>}

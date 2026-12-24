@@ -37,6 +37,7 @@ import { Avatar } from "./art";
 import { Chat } from "./chat";
 import { Settings } from "./settings";
 import { Invitation } from "./invite";
+import { Diagnostics } from "./diagnostics";
 import { Icon, Modal, Identity, TitleBar, describe, statusLabel } from "./ui";
 import { repo } from "./store";
 import { Peer } from "./peer";
@@ -120,11 +121,7 @@ function App() {
       }
       const remember = (p: Address) => people((old) => [p, ...old.filter((a) => a.id !== p.id)]);
       client = new Peer(profile, loadPrefs(), {
-        change: (state) => {
-          rerender((n) => n + 1);
-          if (state.status === "failed")
-            modal((old) => (old === "create" || old === "enter" ? undefined : old));
-        },
+        change: () => rerender((n) => n + 1),
         error: showError,
         refresh,
         contact: remember,
@@ -411,7 +408,7 @@ function App() {
                 {!live && (
                   <button className="channel subtle" onClick={() => invite()}>
                     <UserRoundPlus />
-                    Пригласить друга
+                    Добавить друга
                   </button>
                 )}
               </>
@@ -671,7 +668,17 @@ function App() {
         />
       )}
       {(box === "enter" || box === "create") && (
-        <Invitation peer={peer} initial={box} close={exit} contact={pinned} />
+        <Invitation
+          peer={peer}
+          initial={box}
+          close={exit}
+          contact={pinned}
+          openChat={(id) => {
+            exit();
+            navigate(id);
+          }}
+          network={() => open("stats")}
+        />
       )}
       {box === "identity" && person && (
         <Modal title="Проверка профиля" close={exit}>
@@ -724,6 +731,8 @@ function App() {
                   <b>{stats.loss == null ? "Нет данных" : stats.loss.toFixed(1) + "%"}</b>
                 </div>
               </>
+            ) : s.report ? (
+              <Diagnostics report={s.report} />
             ) : (
               <p className="hint">
                 Проверьте доступность STUN и разрешения брандмауэра. При строгом NAT попробуйте свой

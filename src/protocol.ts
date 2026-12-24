@@ -23,6 +23,37 @@ export function validName(name: unknown): name is string {
     !/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(name)
   );
 }
+function validAddress(p: Address): boolean {
+  return (
+    keyId(p?.id) && validName(p.name) && Number.isInteger(p.avatar) && p.avatar >= 0 && p.avatar < 6
+  );
+}
+
+const cardDomain = "DiStrike/1/Contact:";
+export async function makeCard({ id, name, avatar }: Address) {
+  const body = base64(utf.encode(JSON.stringify([id, name, avatar])).buffer);
+  return "DSF1." + body + "." + (await repo.sign(cardDomain + body));
+}
+
+export async function readCard(code: string, me: string, pin?: string): Promise<Address> {
+  const match = /^DSF1\.([a-zA-Z0-9_-]{1,480})\.([a-zA-Z0-9_-]{86})$/.exec(code);
+  if (!match) throw Error("Скопируйте код друга целиком, начиная с DSF1.");
+  const [, body, signature] = match;
+  const [id, name, avatar] = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes(body)));
+  const contact = { id, name, avatar };
+  if (!validAddress(contact) || !(await validSignature(id, cardDomain + body, signature)))
+    throw Error("Подпись кода друга недействительна. Запросите код заново.");
+  if (id === me) throw Error("Это ваш код. Вставьте код друга.");
+  if (pin && id !== pin) throw Error("Код другого пользователя. Проверьте собеседника.");
+  return contact;
+}
+
+async function validSignature(id: string, payload: string, signature: string) {
+  const sig = bytes(signature);
+  if (base64(sig.buffer) !== signature) return false;
+  const key = await crypto.subtle.importKey("raw", bytes(id), "Ed25519", false, ["verify"]);
+  return crypto.subtle.verify("Ed25519", key, sig, utf.encode(payload));
+}
 export async function verify(raw: string, me: string, pin?: string, nonce?: string): Promise<Session> {
   if (raw.length > 35000) throw Error("Слишком большой пакет");
   const [payload, signature] = JSON.parse(raw);
@@ -36,11 +67,7 @@ export async function verify(raw: string, me: string, pin?: string, nonce?: stri
   const data: Session = JSON.parse(payload.slice("DiStrike/1/SDP:".length));
   const { from, to, type, sdp, expires } = data;
   if (
-    !keyId(from?.id) ||
-    !validName(from.name) ||
-    !Number.isInteger(from.avatar) ||
-    from.avatar < 0 ||
-    from.avatar >= 6 ||
+    !validAddress(from) ||
     !keyId(data.nonce) ||
     !Number.isSafeInteger(expires) ||
     expires < Date.now() ||
@@ -58,9 +85,7 @@ export async function verify(raw: string, me: string, pin?: string, nonce?: stri
       : type !== "offer" || (to !== "" && to !== me)
   )
     throw Error("Код для другой сессии");
-  const key = await crypto.subtle.importKey("raw", bytes(from.id), "Ed25519", false, ["verify"]);
-  if (!(await crypto.subtle.verify("Ed25519", key, bytes(signature), utf.encode(payload))))
-    throw Error("Подпись не прошла проверку");
+  if (!(await validSignature(from.id, payload, signature))) throw Error("Подпись не прошла проверку");
   return data;
 }
 

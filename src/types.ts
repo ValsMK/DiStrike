@@ -51,14 +51,22 @@ export function loadPrefs(): Preferences {
 export function ice(p: Preferences): RTCConfiguration {
   const iceServers: RTCIceServer[] = [];
   if (p.stun && !p.relay) {
-    if (!/^stun:[^\s/]+$/i.test(p.stun)) throw Error("Проверьте адрес STUN");
-    iceServers.push({ urls: p.stun });
+    const urls = [...new Set(p.stun.trim().split(/[,;\s]+/))];
+    if (urls.length > 4 || urls.some((u) => !/^stun:[^\s/?#@]+$/i.test(u)))
+      throw Error("Укажите до четырёх адресов stun:сервер:порт через запятую");
+    iceServers.push({ urls });
   }
   if (p.turn) {
-    if (!/^turns?:[^\s/]+$/i.test(p.turn) || !p.username || !p.password)
+    const urls = [...new Set(p.turn.trim().split(/[,;\s]+/))];
+    if (
+      urls.length > 4 ||
+      urls.some((u) => !/^turns?:[^\s/?#@]+(?:\?transport=(?:udp|tcp))?$/i.test(u)) ||
+      !p.username ||
+      !p.password
+    )
       throw Error("Для TURN нужны адрес, логин и пароль");
     iceServers.push({
-      urls: p.turn,
+      urls,
       username: p.username,
       credential: p.password,
     });

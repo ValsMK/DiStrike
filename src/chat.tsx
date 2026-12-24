@@ -136,11 +136,11 @@ export function Chat({ peer, to, lines, filter, refresh, error, invite, edit, ol
                   </button>
                 ) : (
                   <>
-                    <p>Чтобы начать общение, пригласите друга или введите его код.</p>
+                    <p>Обменяйтесь кодами друга или создайте приглашение для разговора.</p>
                     <div className="row flex-wrap mt-4">
                       <button className="btn primary" onClick={() => invite(false)}>
                         <UserRoundPlus />
-                        Пригласить друга
+                        Добавить друга
                       </button>
                       <button className="btn secondary" onClick={() => invite(true)}>
                         <KeyRound />
