@@ -4,17 +4,44 @@ import { start } from "../server/index.mjs";
 import { once } from "node:events";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 
 const vite = await createServer({ server: { host: "127.0.0.1", port: 0 } });
 await vite.listen();
 const signal = start(0);
 await once(signal, "listening");
 const ws = "ws://127.0.0.1:" + signal.address().port;
-let browser;
+let browser, relay;
 try {
+  const indirect = process.argv.includes("--relay");
+  let turnOptions = {};
+  if (indirect) {
+    const secret = randomUUID();
+    const bin = join(
+      process.env.CARGO_TARGET_DIR ?? "tests/relay/target",
+      "debug",
+      "distrike-test-relay" + (process.platform === "win32" ? ".exe" : ""),
+    );
+    relay = spawn(bin, [], {
+      windowsHide: true,
+      env: { ...process.env, DISTRIKE_RELAY_TEST_SECRET: secret },
+    });
+    const [data] = await once(relay.stdout, "data", { signal: AbortSignal.timeout(6000) });
+    const port = Number(String(data).trim());
+    assert.ok(port > 0 && port < 65536);
+    turnOptions = {
+      turn: "turn:127.0.0.1:" + port + "?transport=udp",
+      username: "pair",
+      password: secret,
+      relay: true,
+    };
+  }
   browser = await chromium.launch({
     channel: process.env.BROWSER ?? "msedge",
     args: [
+      ...(indirect ? ["--allow-loopback-in-peer-connection"] : []),
       "--use-fake-device-for-media-stream",
       "--use-fake-ui-for-media-stream",
       "--autoplay-policy=no-user-gesture-required",
@@ -29,34 +56,86 @@ try {
         if (msg.type() === "warning" || msg.type() === "error") console.log(msg.text());
       });
       await page.goto(vite.resolvedUrls.local[0] + "tests/transport.html");
-      await page.evaluate(async (name) => {
-        const { Peer } = await import("/src/peer.ts");
-        const { repo } = await import("/src/store.ts");
-        const { defaults } = await import("/src/types.ts");
-        const me = { ...(await repo.identity()), name };
-        await repo.profile(me);
-        window.db = repo;
-        window.p = new Peer(
-          me,
-          { ...defaults, stun: "" },
-          {
-            change: () => {},
-            online: () => {},
-            error: (e) => console.error(e.message),
-            refresh: () => {},
-          },
-        );
-      }, name);
+      await page.evaluate(
+        async ({ name, turnOptions }) => {
+          const { Peer } = await import("/src/peer.ts");
+          const { repo } = await import("/src/store.ts");
+          const { defaults } = await import("/src/types.ts");
+          const me = { ...(await repo.identity()), name };
+          await repo.profile(me);
+          window.db = repo;
+          window.p = new Peer(
+            me,
+            { ...defaults, stun: "", ...turnOptions },
+            {
+              change: () => {},
+              online: () => {},
+              error: (e) => console.error(e.message),
+              refresh: () => {},
+            },
+          );
+        },
+        { name, turnOptions },
+      );
       return page;
     }),
   );
-  const wait = (page, fn) => page.waitForFunction(fn, undefined, { timeout: 15000 });
+  const wait = (page, fn) =>
+    page.waitForFunction(fn, undefined, { timeout: indirect ? 45000 : 15000 }).catch(async (e) => {
+      for (const t of [a, b])
+        console.log(
+          await t.evaluate(() => ({
+            status: p.state.status,
+            report: p.state.report,
+            ice: p.pc?.iceConnectionState,
+            gathering: p.pc?.iceGatheringState,
+          })),
+        );
+      throw e;
+    });
   const both = (fn) => Promise.all([a, b].map((page) => wait(page, fn)));
+  if (!indirect) {
+    const cards = await Promise.all(
+      [a, b].map((page) =>
+        page.evaluate(async () => {
+          const { makeCard } = await import("/src/protocol.ts");
+          return makeCard(p.me);
+        }),
+      ),
+    );
+    await assert.rejects(
+      a.evaluate((code) => p.addFriend(code), cards[0]),
+      /Это ваш код/,
+    );
+    const [prefix, body, sig] = cards[1].split(".");
+    const forged = [prefix, body, (sig[0] === "A" ? "B" : "A") + sig.slice(1)].join(".");
+    await assert.rejects(
+      a.evaluate((code) => p.addFriend(code), forged),
+      /Подпись/,
+    );
+    await assert.rejects(
+      a.evaluate((code) => p.addFriend(code, p.me.id), cards[1]),
+      /другого пользователя/,
+    );
+    assert.equal(await a.evaluate(async () => (await db.contacts()).length), 0);
+    console.log("invalid friend signatures and self-add rejected");
+  }
   const offer = await a.evaluate(async () => {
     await p.begin();
     return p.state.code;
   });
+  if (!offer) console.log(await a.evaluate(() => p.state.report));
   assert.ok(offer.startsWith("DS1."));
+  if (!indirect) {
+    await b.evaluate(async (code) => {
+      p.prefs.relay = true;
+      await p.accept(code);
+      p.prefs.relay = false;
+    }, offer);
+    assert.equal(await b.evaluate(() => p.state.status), "failed");
+    assert.equal(await b.evaluate(async () => (await db.contacts()).length), 1);
+    console.log("signed invitation retained when transport cannot start");
+  }
   await b.evaluate(async (code) => {
     const { unpack } = await import("/src/encoding.ts");
     const { verify } = await import("/src/protocol.ts");
@@ -71,16 +150,18 @@ try {
   }, offer);
   // Simulate one-way reachability. The guest cannot reach the advertised
   // address until the host pastes the answer and starts its own ICE checks.
-  const delayedOffer = await a.evaluate(async (code) => {
-    const { pack, unpack } = await import("/src/encoding.ts");
-    const { seal, verify } = await import("/src/protocol.ts");
-    const info = await verify(await unpack(code), "test-recipient");
-    info.sdp = info.sdp.replace(
-      /^a=candidate:.*\r\n/gm,
-      "a=candidate:1 1 udp 2122260223 127.0.0.1 59978 typ host generation 0\r\n",
-    );
-    return pack(await seal(info));
-  }, offer);
+  const delayedOffer = indirect
+    ? offer
+    : await a.evaluate(async (code) => {
+        const { pack, unpack } = await import("/src/encoding.ts");
+        const { seal, verify } = await import("/src/protocol.ts");
+        const info = await verify(await unpack(code), "test-recipient");
+        info.sdp = info.sdp.replace(
+          /^a=candidate:.*\r\n/gm,
+          "a=candidate:1 1 udp 2122260223 127.0.0.1 59978 typ host generation 0\r\n",
+        );
+        return pack(await seal(info));
+      }, offer);
   const answer = await b.evaluate(async (code) => {
     await p.accept(code);
     const link = p.pc;
@@ -90,7 +171,7 @@ try {
     });
     return p.state.code;
   }, delayedOffer);
-  await b.waitForFunction(() => window.firstCheckFailed, undefined, { timeout: 45000 });
+  if (!indirect) await b.waitForFunction(() => window.firstCheckFailed, undefined, { timeout: 45000 });
   assert.equal(
     await b.evaluate(() => p.state.status),
     "connecting",
@@ -100,7 +181,14 @@ try {
   assert.equal(await b.evaluate(async () => (await db.contacts()).length), 1);
   await a.evaluate((code) => p.accept(code), answer);
   await both(() => p.state.status === "online");
-  console.log("SDP validated, delayed manual answer connected after initial ICE failure");
+  if (indirect) {
+    await both(() => p.state.stats?.relay);
+    await both(
+      () =>
+        p.state.report?.local.relay > 0 && p.state.report.remote.relay > 0 && !p.state.report.local.host,
+    );
+    console.log("confirmed TURN-only candidate pairs at both endpoints");
+  } else console.log("SDP validated, delayed manual answer connected after initial ICE failure");
   const save = async (page, body) =>
     page.evaluate(async (body) => {
       const peer = (await db.contacts())[0].id;
@@ -176,10 +264,42 @@ try {
     return all.length === 28 && all.every((m) => m.delivered) && all.at(-1).body === "пакет 23";
   });
   console.log("backlog drained, duplicate suppressed");
+  if (!indirect) {
+    const offers = await Promise.all(
+      [a, b].map(async (page) => {
+        const { id, code } = await page.evaluate(async () => {
+          p.close();
+          p.prefs.ws = "";
+          await p.begin();
+          return { id: p.me.id, code: p.state.code };
+        });
+        return { id, code, page };
+      }),
+    );
+    const [lower, higher] = offers.sort((l, r) => (l.id < r.id ? -1 : 1));
+    // The stale answer was signed by B for A, regardless of key ordering.
+    await assert.rejects(
+      a.evaluate((code) => p.accept(code), answer),
+      /Код для другой сессии/,
+    );
+    await assert.rejects(
+      lower.page.evaluate((code) => p.accept(code), higher.code),
+      /Вы оба/,
+    );
+    const response = await higher.page.evaluate(async (code) => {
+      await p.accept(code);
+      return p.state.code;
+    }, lower.code);
+    await lower.page.evaluate((code) => p.accept(code), response);
+    await both(() => p.state.status === "online");
+    await both(async () => (await db.contacts()).length === 1);
+    console.log("simultaneous offers resolved; old answer rejected; no duplicate contacts");
+  }
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();
   for (const s of signal.clients) s.terminate();
   signal.close();
+  relay?.kill();
   await vite.close();
 }
