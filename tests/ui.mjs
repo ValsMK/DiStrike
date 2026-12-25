@@ -81,14 +81,14 @@ const btn = (page, title) => page.getByRole("button", { name: title, exact: true
 const click = (page, title) => btn(page, title).click();
 const snap = (p, name) => p.screenshot({ path: "test-results/" + scope + "-" + name + ".png" });
 const check = async (page, name) => {
-  const force = viaIroh && (!mixed || name === "Орион");
+  const force = viaIroh && !mixed;
   await page.locator(".who").click();
   await page.getByLabel("Отображаемое имя").fill(name);
   await click(page, name === "Ветер" ? "Аватар 3" : "Аватар 1");
   await click(page, "Сохранить");
   await click(page, "Диагностика подключения");
   await click(page, "Настройки сети");
-  await page.getByLabel(/^STUN/).fill("");
+  if (!mixed) await page.getByLabel(/^STUN/).fill("");
   if (native) {
     const builtin = page.getByLabel("Встроенный TURN через iroh");
     assert.ok(await builtin.isChecked());
@@ -101,7 +101,7 @@ const check = async (page, name) => {
   assert.match(report, viaIroh ? /STUN 0 · TURN 1/ : /STUN 0 · TURN 0/);
   if (viaIroh) {
     assert.match(report, /iroh ready/);
-    assert.match(report, force ? /local 0 \/ 0 \/ [1-9]/ : /local \d+ \/ 0 \/ [1-9]/);
+    assert.match(report, /local 0 \/ 0 \/ [1-9]/);
     console.log("native TURN allocation obtained, public iroh relay connected");
   }
   assert.doesNotMatch(report, /candidate:|\d+\.\d+\.\d+\.\d+/);
@@ -215,7 +215,10 @@ try {
   }
   await send(b, "Да, всё слышно?");
   await a.getByText("Да, всё слышно?", { exact: true }).waitFor();
-  await a.locator("[title=Доставлено]").nth(viaIroh ? 1 : 0).waitFor();
+  await a
+    .locator("[title=Доставлено]")
+    .nth(viaIroh ? 1 : 0)
+    .waitFor();
   console.log("invite via UI, bidirectional messages and ACK");
   for (const p of [a, b]) await click(p, "Войти в голосовой чат");
   for (const p of [a, b])

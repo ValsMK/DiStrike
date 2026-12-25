@@ -85,11 +85,14 @@ export async function collect(
   signal: AbortSignal,
 ) {
   const start = performance.now();
-  const stun = !!p.stun && !p.relay,
-    turn = !!p.turn || builtIn(p);
+  const config = pc.getConfiguration();
+  const stun = !!p.stun && config.iceTransportPolicy !== "relay",
+    turn = !!p.turn || (builtIn(p) && config.iceTransportPolicy === "relay");
   // The embedded server has exactly one allocation. Waiting for unrelated
   // VPN adapters here may consume the entire deadline for a relayed answer.
-  const loopbackOnly = p.relay && (builtIn(p) || /^turn:127\.0\.0\.1:\d+\?transport=udp$/.test(p.turn));
+  const loopbackOnly =
+    config.iceTransportPolicy === "relay" &&
+    (builtIn(p) || /^turn:127\.0\.0\.1:\d+\?transport=udp$/.test(p.turn));
   await pc.setLocalDescription(desc);
   if (!signal.aborted && pc.iceGatheringState !== "complete") {
     await new Promise<void>((resolve) => {
