@@ -59,7 +59,10 @@ export function builtIn(p: Preferences) {
 }
 export function ice(p: Preferences, local?: RTCIceServer): RTCConfiguration {
   const iceServers: RTCIceServer[] = [];
-  if (p.stun && !p.relay) {
+  // The embedded TURN allocation is virtual. Its only valid destination is
+  // the other allocation, never a host or public STUN candidate.
+  const relayOnly = !!local || p.relay;
+  if (p.stun && !relayOnly) {
     const urls = [...new Set(p.stun.trim().split(/[,;\s]+/))];
     if (urls.length > 4 || urls.some((u) => !/^stun:[^\s/?#@]+$/i.test(u)))
       throw Error("Укажите до четырёх адресов stun:сервер:порт через запятую");
@@ -84,7 +87,7 @@ export function ice(p: Preferences, local?: RTCIceServer): RTCConfiguration {
   if (p.relay && !p.turn && !builtIn(p)) throw Error("Укажите TURN или отключите режим «Только TURN»");
   return {
     iceServers,
-    iceTransportPolicy: p.relay ? "relay" : "all",
+    iceTransportPolicy: relayOnly ? "relay" : "all",
     bundlePolicy: "max-bundle",
   };
 }

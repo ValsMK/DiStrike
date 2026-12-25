@@ -273,7 +273,7 @@ impl Session {
         {
             return Err(INVALID);
         }
-        let pipes = self.pipes.take().ok_or(INVALID)?;
+        let mut pipes = self.pipes.take().ok_or(INVALID)?;
         self.allocation
             .peer
             .set((Ipv4Addr::LOCALHOST, remote.port).into())
@@ -281,34 +281,43 @@ impl Session {
         let ep = self.endpoint.clone();
         let (ready, rx) = oneshot::channel();
         self.task = Some(tokio::spawn(async move {
-            let conn = if dial {
-                let addr = EndpointAddr::new(peer).with_relay_url(relay);
-                let Ok(Ok(conn)) = timeout(Duration::from_secs(20), ep.connect(addr, ALPN)).await
-                else {
-                    return;
-                };
-                conn
-            } else {
-                loop {
-                    let Some(incoming) = ep.accept().await else {
-                        return;
-                    };
+            let mut ready = Some(ready);
+            loop {
+                let conn = if dial {
+                    let addr = EndpointAddr::new(peer).with_relay_url(relay.clone());
                     let Ok(Ok(conn)) =
-                        timeout(Duration::from_secs(8), async { incoming.await }).await
+                        timeout(Duration::from_secs(6), ep.connect(addr, ALPN)).await
                     else {
+                        tokio::time::sleep(Duration::from_millis(650)).await;
                         continue;
                     };
-                    if conn.remote_id() == peer {
-                        break conn;
+                    conn
+                } else {
+                    loop {
+                        let Some(incoming) = ep.accept().await else {
+                            return;
+                        };
+                        let Ok(Ok(conn)) =
+                            timeout(Duration::from_secs(8), async { incoming.await }).await
+                        else {
+                            continue;
+                        };
+                        if conn.remote_id() == peer {
+                            break conn;
+                        }
+                        conn.close(0u32.into(), b"unexpected peer");
                     }
-                    conn.close(0u32.into(), b"unexpected peer");
+                };
+                if conn.remote_id() != peer {
+                    return;
                 }
-            };
-            if conn.remote_id() != peer {
-                return;
+                if let Some(notify) = ready.take() {
+                    let _ = notify.send(());
+                }
+                forward(conn, &mut pipes).await;
+                // Preserve the local TURN allocation across a transient relay loss.
+                tokio::time::sleep(Duration::from_millis(350)).await;
             }
-            let _ = ready.send(());
-            forward(conn, pipes).await;
         }));
         Ok(rx)
     }
@@ -325,11 +334,11 @@ impl Session {
 
 // QUIC datagrams avoid blocking audio on a lost packet. Larger DTLS/SCTP
 // packets that exceed QUIC's path MTU use one bounded unidirectional stream.
-async fn forward(conn: Connection, mut pipes: Pipes) {
+async fn forward(conn: Connection, pipes: &mut Pipes) {
     let transmit = async {
         while let Some(buf) = pipes.rx.recv().await {
             if buf.len() <= conn.max_datagram_size().unwrap_or(0) {
-                if conn.send_datagram(buf.into()).is_err() {
+                if conn.send_datagram(buf.into()).is_err() && conn.close_reason().is_some() {
                     break;
                 }
             } else {
@@ -353,7 +362,7 @@ async fn forward(conn: Connection, mut pipes: Pipes) {
         while let Ok(mut stream) = conn.accept_uni().await {
             let Ok(Ok(buf)) = timeout(Duration::from_secs(5), stream.read_to_end(MAX_PACKET)).await
             else {
-                break;
+                continue;
             };
             let _ = pipes.tx.try_send(buf);
         }
