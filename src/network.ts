@@ -1,4 +1,5 @@
-import { ice, type Preferences } from "./types";
+import { builtIn, ice, type Preferences } from "./types";
+import { openBridge, type BridgeStatus } from "./relay";
 import { version } from "../package.json";
 
 // Only aggregate counts and numeric error codes are allowed in diagnostics.
@@ -22,6 +23,7 @@ export type Report = {
   iceState: RTCIceConnectionState;
   stun: boolean;
   turn: boolean;
+  bridge?: BridgeStatus;
 };
 
 export function formatCounts(n: Counts) {
@@ -35,6 +37,7 @@ export function summary(r: Report) {
     "local " + formatCounts(r.local),
     r.remote ? "remote " + formatCounts(r.remote) : "",
     "STUN " + Number(r.stun) + " · TURN " + Number(r.turn),
+    r.bridge ? "iroh " + r.bridge : "",
     r.codes.length ? "ICE errors " + r.codes.join(", ") : "",
   ]
     .filter(Boolean)
@@ -43,6 +46,17 @@ export function summary(r: Report) {
 
 export function advice(r: Report) {
   if (r.iceState === "completed" || r.iceState === "connected") return "Сетевой маршрут установлен.";
+  if (r.bridge === "incompatible")
+    return "Друг не передал данные встроенного TURN. Обновите оба приложения до 0.1.3 или новее и включите встроенный TURN на обоих ПК.";
+  if (r.bridge === "unavailable")
+    return "Бесплатный ретранслятор iroh недоступен. Проверьте сеть или укажите свой TURN.";
+  if (r.bridge === "failed")
+    return "Не удалось связать ретрансляторы. Проверьте сеть на обоих компьютерах или укажите свой TURN.";
+  if (r.bridge && !r.local.relay)
+    return "Нет локального маршрута TURN. Проверьте версию WebView2 и повторите подключение.";
+  if (r.bridge === "ready" && r.local.relay)
+    return "Встроенный TURN готов. Для связи через него нужен DiStrike 0.1.3 или новее на обоих компьютерах.";
+  if (r.bridge === "linked") return "Ретрансляторы связаны. Проверяется канал WebRTC.";
   if (r.turn && !r.local.relay) {
     if (r.codes.includes(401) || r.codes.includes(441))
       return "TURN отклонил авторизацию. Проверьте логин, пароль и срок их действия.";
@@ -72,32 +86,32 @@ export async function collect(
 ) {
   const start = performance.now();
   const stun = !!p.stun && !p.relay,
-    turn = !!p.turn;
+    turn = !!p.turn || builtIn(p);
+  // The embedded server has exactly one allocation. Waiting for unrelated
+  // VPN adapters here may consume the entire deadline for a relayed answer.
+  const loopbackOnly = p.relay && (builtIn(p) || /^turn:127\.0\.0\.1:\d+\?transport=udp$/.test(p.turn));
   await pc.setLocalDescription(desc);
   if (!signal.aborted && pc.iceGatheringState !== "complete") {
     await new Promise<void>((resolve) => {
-      // Wait for late server responses on VPN adapters. Once the requested
-      // kinds are available, do not wait for unrelated interfaces to time out.
-      let quiet = 0;
+      // DS1 sends one snapshot, so a quiet interval does not establish that
+      // all interfaces or relay transports have finished gathering.
       function done() {
         clearTimeout(deadline);
-        clearTimeout(quiet);
         pc.removeEventListener("icecandidate", changed);
         pc.removeEventListener("icegatheringstatechange", changed);
         signal.removeEventListener("abort", done);
         resolve();
       }
       function changed() {
-        if (pc.iceGatheringState === "complete") return done();
-        const c = candidateCounts(pc.localDescription?.sdp ?? "");
-        if ((!stun || c.srflx) && (!turn || c.relay) && (c.host || c.relay || c.srflx)) {
-          clearTimeout(quiet);
-          quiet = window.setTimeout(done, 750);
-        }
+        if (
+          pc.iceGatheringState === "complete" ||
+          (loopbackOnly && candidateCounts(pc.localDescription?.sdp ?? "").relay)
+        )
+          done();
       }
-      const deadline = window.setTimeout(done, turn ? 18000 : 12000);
+      const deadline = window.setTimeout(done, p.turn ? 18000 : 12000);
       signal.addEventListener("abort", done, { once: true });
-      pc.addEventListener("icecandidate", changed);
+      if (loopbackOnly) pc.addEventListener("icecandidate", changed);
       pc.addEventListener("icegatheringstatechange", changed);
       changed();
     });
@@ -125,13 +139,23 @@ export function trackErrors(pc: RTCPeerConnection) {
 }
 
 export async function diagnose(prefs: Preferences, signal: AbortSignal) {
-  const pc = new RTCPeerConnection(ice(prefs));
-  const errors = trackErrors(pc);
+  const lifetime = new AbortController();
+  const stop = () => lifetime.abort();
+  signal.throwIfAborted();
+  signal.addEventListener("abort", stop, { once: true });
+  let pc: RTCPeerConnection | undefined;
   try {
+    const bridge = await openBridge(prefs, lifetime.signal);
+    signal.throwIfAborted();
+    pc = new RTCPeerConnection(ice(prefs, bridge?.server));
+    const errors = trackErrors(pc);
     pc.createDataChannel("check");
     const { report } = await collect(pc, await pc.createOffer(), prefs, errors, signal);
+    if (builtIn(prefs)) report.bridge = bridge ? "ready" : "unavailable";
     return report;
   } finally {
-    pc.close();
+    signal.removeEventListener("abort", stop);
+    stop();
+    pc?.close();
   }
 }

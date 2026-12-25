@@ -1,5 +1,6 @@
 import type { Address, Preferences } from "./types";
-import { ice } from "./types";
+import { builtIn, ice } from "./types";
+import { openBridge, linkBridge, type Bridge, type BridgeStatus } from "./relay";
 import { advice, candidateCounts, collect, trackErrors, type Report } from "./network";
 import { repo } from "./store";
 import { Voice } from "./audio";
@@ -76,6 +77,8 @@ export class Peer {
   private queue: Promise<void> = Promise.resolve();
   private statsBusy = false;
   private gathering = new AbortController();
+  private bridge?: Bridge;
+  private bridgeStatus?: BridgeStatus;
   private iceErrors = new Set<number>();
   private update(patch: Partial<State>) {
     this.state = { ...this.state, ...patch };
@@ -97,6 +100,8 @@ export class Peer {
   }
   private drop() {
     this.gathering.abort();
+    this.bridge = undefined;
+    this.bridgeStatus = undefined;
     clearTimeout(this.connectTimer);
     clearInterval(this.statsTimer);
     clearTimeout(this.typingTimer);
@@ -168,22 +173,38 @@ export class Peer {
     this.socket?.close();
     if (!this.socket) this.reopen();
   }
-  private create(initiator: boolean) {
+  private async create(initiator: boolean, supportsBridge = true) {
     this.drop();
-    const pc = (this.pc = new RTCPeerConnection(ice(this.prefs)));
     this.gathering = new AbortController();
+    const signal = this.gathering.signal;
+    this.since = Date.now();
+    this.update({ status: "creating", peer: undefined, localOnly: false, report: undefined });
+    const prefs = this.prefs;
+    if (builtIn(prefs)) {
+      if (!supportsBridge && prefs.relay)
+        throw Error("Для встроенного TURN обновите оба приложения до 0.1.3 и включите его на обоих ПК.");
+      let bridge: Bridge | undefined;
+      try {
+        if (supportsBridge) bridge = await openBridge(prefs, signal);
+      } catch (e) {
+        if (signal.aborted) return;
+        throw e;
+      }
+      if (signal.aborted) return;
+      this.bridge = bridge;
+      this.bridgeStatus = bridge ? "ready" : supportsBridge ? "unavailable" : "incompatible";
+    }
+    const pc = (this.pc = new RTCPeerConnection(ice(prefs, this.bridge?.server)));
     this.iceErrors = trackErrors(pc);
     pc.oniceconnectionstatechange = () => {
       if (pc === this.pc && this.state.report)
         this.update({ report: { ...this.state.report, iceState: pc.iceConnectionState } });
     };
-    this.since = Date.now();
-    this.update({ status: "creating", peer: undefined, localOnly: false, report: undefined });
     pc.onconnectionstatechange = () => {
       if (pc !== this.pc) return;
-      // ICE can fail before the host pastes the answer, then recover on an
-      // incoming check. Keep this transport alive until the manual deadline.
-      if (!this.route && this.state.status !== "online") return;
+      // ICE can fail before the host receives the answer, then recover on
+      // an incoming check. Keep both transports alive until their deadline.
+      if (this.state.status !== "online") return;
       if (pc.connectionState === "failed") this.lost(pc);
       if (pc.connectionState === "disconnected") {
         window.setTimeout(() => {
@@ -219,6 +240,7 @@ export class Peer {
     if (!result) return;
     if (pc !== this.pc) return;
     const { sdp, report } = result;
+    report.bridge = this.bridgeStatus;
     if (pc.remoteDescription) report.remote = candidateCounts(pc.remoteDescription.sdp);
     this.update({ report, localOnly: !report.local.srflx && !report.local.relay });
     if (!report.local.host && !report.local.srflx && !report.local.relay) throw Error(advice(report));
@@ -228,6 +250,7 @@ export class Peer {
       to,
       nonce: this.nonce,
       expires: Date.now() + ttl,
+      bridge: report.local.relay ? this.bridge?.route : undefined,
       sdp,
     });
   }
@@ -241,23 +264,48 @@ export class Peer {
           Error(
             waitingForCode
               ? "Время действия приглашения истекло. Создайте новый код."
-              : "Связь не установлена. Проверьте STUN или настройте TURN. Контакт сохранён.",
+              : this.state.report?.bridge === "incompatible"
+                ? "Обновите оба приложения до 0.1.3 и включите встроенный TURN на обоих ПК. Контакт сохранён."
+                : this.state.report?.bridge
+                  ? "Не удалось открыть канал WebRTC. Проверьте отчёт на обоих компьютерах. Контакт сохранён."
+                  : "Связь не установлена. Проверьте STUN или настройте TURN. Контакт сохранён.",
           ),
         );
     }, ms);
   }
   private async offer() {
-    const pc = this.create(true);
+    const pc = await this.create(true);
+    if (!pc || pc !== this.pc) return;
     this.nonce = randomKey();
     const data = await this.local(pc, await pc.createOffer(), this.pin ?? "");
     if (!data || this.pc !== pc) return;
-    this.timeout(pc, this.route ? 30000 : ttl, !this.route);
+    this.timeout(pc, this.route ? 55000 : ttl, !this.route);
     this.update({ status: "waiting" });
     return data;
   }
   private async applyRemote(pc: RTCPeerConnection, info: Session) {
     await pc.setRemoteDescription({ type: info.type, sdp: info.sdp });
     if (pc !== this.pc) return false;
+    if (this.bridge) {
+      const setStatus = (status: BridgeStatus) => {
+        if (pc !== this.pc) return;
+        this.bridgeStatus = status;
+        if (this.state.report) this.update({ report: { ...this.state.report, bridge: status } });
+      };
+      if (info.bridge) {
+        setStatus("connecting");
+        void linkBridge(this.bridge, info.bridge, info.type === "answer").then(
+          () => setStatus("linked"),
+          () => setStatus("failed"),
+        );
+      } else {
+        setStatus("incompatible");
+        if (this.prefs.relay)
+          throw Error(
+            "У друга не включён встроенный TURN. Обновите оба приложения до 0.1.3 и включите его на обоих ПК.",
+          );
+      }
+    }
     if (this.state.report)
       this.update({ report: { ...this.state.report, remote: candidateCounts(info.sdp) } });
     return true;
@@ -272,7 +320,8 @@ export class Peer {
     return profile;
   }
   private async answer(info: Session) {
-    const pc = this.create(false);
+    const pc = await this.create(false, !!info.bridge);
+    if (!pc || pc !== this.pc) return;
     this.nonce = info.nonce;
     this.update({ peer: info.from });
     if (!(await this.applyRemote(pc, info))) return;
